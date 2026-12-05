@@ -388,3 +388,40 @@ def test_headless_run_all_end_to_end(tmp_path: Path) -> None:
     assert (pb_dir / "run_manifest.json").exists()
     assert (pb_dir / "stage01_etl_and_lgbm_baseline.png").exists()
     assert (pb_dir / "solana_inner_pool_quant_dashboard.png").exists()
+
+
+def test_multi_token_query_result_streaming_etl(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "multi_raw"
+    raw_dir.mkdir(parents=True)
+    out_dir = tmp_path / "multi_parquet"
+
+    row_a1 = _make_row("8", 500_000, 1_796_494_000, 0, 1_000_000_000_000_000, 10000, "DevA1111111111111111", "0x0", "TokA1111pump")
+    row_a1["token_address"] = "TokA1111pump"
+    row_a1["launch_datetime"] = "2026-12-6, 02:30"
+    row_a2 = _make_row("1", 500_001, 1_796_494_002, 2_000_000_000, 50_000_000_000_000, 5450, "BuyerA111111111111")
+    row_a2["token_address"] = "TokA1111pump"
+    row_a2["launch_datetime"] = ""
+
+    row_b1 = _make_row("1", 500_002, 1_796_494_004, 1_500_000_000, 40_000_000_000_000, 7121, "BuyerB111111111111", launch_time=None)
+    row_b1["token_address"] = "TokB2222pump"
+    row_b1["launch_datetime"] = ""
+
+    # Write as line-delimited JSON array split across 2 files with an overlapping duplicate row
+    (raw_dir / "query_result_part1.json").write_text(
+        "[\n" + json.dumps(row_a2) + ",\n" + json.dumps(row_a1) + "\n]\n",
+        encoding="utf-8",
+    )
+    (raw_dir / "query_result_part2.json").write_text(
+        "[\n" + json.dumps(row_b1) + ",\n" + json.dumps(row_a2) + "\n]\n",
+        encoding="utf-8",
+    )
+
+    df = convert_json_dir_to_parquet(raw_dir, out_dir)
+    assert "launch_time" not in df.columns
+    assert "launch_datetime" not in df.columns
+    assert df["token_id"].n_unique() == 2
+    # Duplicate row_a2 across part1 and part2 must be deduplicated -> 3 unique rows total
+    assert df.height == 3
+    tok_a = df.filter(df["token_id"] == "TokA1111pump").sort("tx_idx")
+    assert tok_a["trade_type"].to_list() == [8, 1]
+    assert tok_a["has_genesis_mint"][0] is True

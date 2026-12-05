@@ -108,6 +108,7 @@ MANUAL_TRADER_SLOT_DELAY_RANGE: Tuple[int, int] = (5, 8)
 FORBIDDEN_FEATURE_COLUMNS: FrozenSet[str] = frozenset(
     {
         "launch_time",
+        "launch_datetime",
         "grad_time_label",
         "is_graduated",
         "grad_slot",

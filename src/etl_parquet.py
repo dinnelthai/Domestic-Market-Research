@@ -82,17 +82,28 @@ def extract_archive_to_nvme(archive_path: str | Path, target_dir: str | Path) ->
 
 
 def deduplicate_json_files(json_paths: Sequence[Path]) -> List[Path]:
-    """Deduplicate identical JSON exports by content MD5 digest while preserving deterministic order."""
+    """Deduplicate identical JSON exports by streaming content MD5 digest while preserving deterministic order."""
     seen_hashes: set[str] = set()
     unique_paths: List[Path] = []
     for p in sorted(json_paths):
         if not p.is_file() or p.name.startswith("._"):
             continue
-        digest = hashlib.md5(p.read_bytes()).hexdigest()
+        h = hashlib.md5()
+        with p.open("rb") as fh:
+            while chunk := fh.read(4 * 1024 * 1024):
+                h.update(chunk)
+        digest = h.hexdigest()
         if digest not in seen_hashes:
             seen_hashes.add(digest)
             unique_paths.append(p)
     return unique_paths
+
+
+def _is_multi_token_json(path: Path) -> bool:
+    """Detect multi-token query_result JSON dumps by checking for token_address in the header."""
+    with path.open("rb") as fh:
+        head = fh.read(4096)
+    return b'"token_address"' in head
 
 
 def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
@@ -165,6 +176,28 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
 
     if not token_id:
         token_id = _sanitize_token_fallback(path)
+
+    return _reconstruct_token_events(
+        parsed=parsed,
+        token_id=token_id,
+        source_file=path.name,
+        dev_wallet=dev_wallet,
+        has_genesis_mint=has_genesis_mint,
+        minted_supply_ui=minted_supply_ui,
+    )
+
+
+def _reconstruct_token_events(
+    parsed: List[Dict[str, Any]],
+    token_id: str,
+    source_file: str,
+    dev_wallet: str = "UNKNOWN_DEV",
+    has_genesis_mint: bool = False,
+    minted_supply_ui: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Reconstruct chronological bonding-curve state, VWAP, and outer-pool isolation for one token."""
+    if not parsed:
+        return []
 
     # Sort strictly: trade_type == 8 at index 0, then (block_id ASC, seq_order ASC)
     parsed.sort(
@@ -323,7 +356,7 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
         enriched.append(
             {
                 "token_id": token_id,
-                "source_file": path.name,
+                "source_file": source_file,
                 "has_genesis_mint": has_genesis_mint,
                 "dev_wallet": dev_wallet,
                 "tx_idx": tx_idx,
@@ -423,13 +456,182 @@ def _process_batch_to_shard(args: Tuple[int, List[str], str]) -> Tuple[str, int,
     return (str(out_path), token_count, df.height)
 
 
+RAW_MULTI_SCHEMA: Dict[str, pl.DataType] = {
+    "token_id": pl.Utf8,
+    "source_file": pl.Utf8,
+    "trade_type": pl.Int32,
+    "block_id": pl.Int64,
+    "block_time": pl.Int64,
+    "seq_order": pl.Int64,
+    "sol_amount": pl.Float64,
+    "token_amount": pl.Float64,
+    "gas_lamports": pl.Int64,
+    "caller": pl.Utf8,
+    "receiver": pl.Utf8,
+    "ori_sender": pl.Utf8,
+    "grad_time_label": pl.Int64,
+}
+
+
+def _stream_multi_token_files_to_raw_chunks(
+    json_paths: Sequence[Path],
+    tmp_dir: Path,
+    chunk_rows: int = 250_000,
+) -> List[Path]:
+    """Stream huge multi-token query_result_*.json files into compact ZSTD Parquet chunks."""
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    chunk_paths: List[Path] = []
+    buf: Dict[str, List[Any]] = {k: [] for k in RAW_MULTI_SCHEMA}
+
+    def _flush() -> None:
+        if not buf["token_id"]:
+            return
+        c_path = tmp_dir / f"raw_chunk_{len(chunk_paths):04d}.parquet"
+        pl.DataFrame(buf, schema=RAW_MULTI_SCHEMA).write_parquet(
+            c_path, compression="zstd", compression_level=1
+        )
+        chunk_paths.append(c_path)
+        for lst in buf.values():
+            lst.clear()
+
+    def _append_row(row: Dict[str, Any], source_name: str, seq_val: int) -> None:
+        tid = str(row.get("token_address") or "").strip()
+        if not tid:
+            return
+        buf["token_id"].append(tid)
+        buf["source_file"].append(source_name)
+        buf["trade_type"].append(_parse_int_clean(row.get("trade_type"), default=0))
+        buf["block_id"].append(_parse_int_clean(row.get("block_id"), default=0))
+        buf["block_time"].append(_parse_int_clean(row.get("block_time"), default=0))
+        buf["seq_order"].append(seq_val)
+        buf["sol_amount"].append(float(_parse_int_clean(row.get("amount_coin"), default=0)) / LAMPORTS_PER_SOL)
+        buf["token_amount"].append(float(_parse_int_clean(row.get("amount_token"), default=0)) / TOKEN_DECIMALS_FACTOR)
+        buf["gas_lamports"].append(_parse_int_clean(row.get("gas"), default=0))
+        buf["caller"].append(str(row.get("caller") or "").strip())
+        buf["receiver"].append(str(row.get("receiver") or "").strip())
+        buf["ori_sender"].append(str(row.get("ori_sender") or "").strip())
+        # Strictly strip launch_time & launch_datetime; keep only grad_time_label for audit
+        buf["grad_time_label"].append(_parse_int_clean(row.get("launch_time"), default=0))
+        if len(buf["token_id"]) >= chunk_rows:
+            _flush()
+
+    for file_idx, path in enumerate(sorted(json_paths)):
+        base_seq = 10_000_000_000 - file_idx * 100_000_000
+        line_parsed_any = False
+        with path.open("rb") as fh:
+            for line_idx, raw_line in enumerate(fh):
+                s = raw_line.strip()
+                if not s or s in (b"[", b"]", b"[,", b"],"):
+                    continue
+                if s.endswith(b","):
+                    s = s[:-1]
+                if not s.startswith(b"{"):
+                    continue
+                try:
+                    row = orjson.loads(s)
+                except orjson.JSONDecodeError:
+                    continue
+                if isinstance(row, dict):
+                    line_parsed_any = True
+                    _append_row(row, path.name, base_seq - line_idx)
+
+        if not line_parsed_any:
+            records = orjson.loads(path.read_bytes())
+            if isinstance(records, list):
+                n_rows = len(records)
+                for idx, row in enumerate(records):
+                    if isinstance(row, dict):
+                        _append_row(row, path.name, base_seq + (n_rows - 1 - idx))
+
+    _flush()
+    return chunk_paths
+
+
+def _process_multi_token_jsons_to_shards(
+    json_paths: Sequence[Path],
+    out_dir: Path,
+    start_shard_id: int = 0,
+    n_hash_buckets: int = 16,
+) -> int:
+    """Convert multi-token query_result JSON dumps to ZSTD Parquet shards with low peak RAM."""
+    import shutil
+
+    tmp_dir = out_dir / "_tmp_multi_raw"
+    try:
+        raw_chunks = _stream_multi_token_files_to_raw_chunks(json_paths, tmp_dir)
+        if not raw_chunks:
+            return start_shard_id
+
+        lf = (
+            pl.scan_parquet([str(p) for p in raw_chunks])
+            .unique(
+                subset=[
+                    "token_id",
+                    "block_id",
+                    "trade_type",
+                    "ori_sender",
+                    "sol_amount",
+                    "token_amount",
+                    "gas_lamports",
+                ],
+                keep="first",
+            )
+            .with_columns((pl.col("token_id").hash() % n_hash_buckets).alias("_bucket"))
+        )
+
+        shard_id = start_shard_id
+        for b in range(n_hash_buckets):
+            df_b = lf.filter(pl.col("_bucket") == b).drop("_bucket").collect()
+            if df_b.height == 0:
+                continue
+
+            out_rows: List[Dict[str, Any]] = []
+            for (tid,), grp in df_b.partition_by("token_id", as_dict=True).items():
+                recs = grp.to_dicts()
+                dev_wallet = "UNKNOWN_DEV"
+                has_genesis_mint = False
+                minted_supply_ui = 0.0
+                source_file = recs[0]["source_file"]
+                for r in recs:
+                    if r["trade_type"] == TRADE_TYPE_MINT and not has_genesis_mint:
+                        has_genesis_mint = True
+                        if r["ori_sender"] and r["ori_sender"] != "0x0":
+                            dev_wallet = r["ori_sender"]
+                        minted_supply_ui = max(minted_supply_ui, r["token_amount"])
+                out_rows.extend(
+                    _reconstruct_token_events(
+                        parsed=recs,
+                        token_id=str(tid),
+                        source_file=source_file,
+                        dev_wallet=dev_wallet,
+                        has_genesis_mint=has_genesis_mint,
+                        minted_supply_ui=minted_supply_ui,
+                    )
+                )
+
+            if out_rows:
+                df_out = pl.DataFrame(out_rows, schema=PARQUET_SCHEMA)
+                assert "launch_time" not in df_out.columns
+                assert "launch_datetime" not in df_out.columns
+                df_out.write_parquet(
+                    out_dir / f"trades_part_{shard_id:04d}.parquet",
+                    compression="zstd",
+                    compression_level=3,
+                )
+                shard_id += 1
+        return shard_id
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def convert_json_dir_to_parquet(
     raw_json_dir: str | Path,
     parquet_out_dir: str | Path,
     files_per_shard: int = 100,
     max_workers: int | None = None,
 ) -> pl.DataFrame:
-    """Convert raw JSON directory into ZSTD-compressed Parquet shards in parallel."""
+    """Convert raw JSON directory (single-token or multi-token query_result dumps) into ZSTD Parquet shards."""
     raw_dir = Path(raw_json_dir)
     out_dir = Path(parquet_out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -445,31 +647,57 @@ def convert_json_dir_to_parquet(
     if not unique_jsons:
         return pl.DataFrame(schema=PARQUET_SCHEMA)
 
-    batches: List[Tuple[int, List[str], str]] = []
-    for idx in range(0, len(unique_jsons), max(1, files_per_shard)):
-        chunk = [str(p) for p in unique_jsons[idx : idx + files_per_shard]]
-        batches.append((len(batches), chunk, str(out_dir)))
+    single_jsons: List[Path] = []
+    multi_jsons: List[Path] = []
+    for p in unique_jsons:
+        if _is_multi_token_json(p):
+            multi_jsons.append(p)
+        else:
+            single_jsons.append(p)
 
-    workers = max_workers or min(len(batches), max(1, (os.cpu_count() or 2)))
-    if workers <= 1 or len(batches) == 1:
-        for b in batches:
-            _process_batch_to_shard(b)
-    else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(_process_batch_to_shard, batches))
+    next_shard_id = 0
+    if single_jsons:
+        batches: List[Tuple[int, List[str], str]] = []
+        for idx in range(0, len(single_jsons), max(1, files_per_shard)):
+            chunk = [str(p) for p in single_jsons[idx : idx + files_per_shard]]
+            batches.append((len(batches), chunk, str(out_dir)))
+
+        workers = max_workers or min(len(batches), max(1, (os.cpu_count() or 2)))
+        if workers <= 1 or len(batches) == 1:
+            for b in batches:
+                _process_batch_to_shard(b)
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_process_batch_to_shard, batches))
+        next_shard_id = len(batches)
+
+    if multi_jsons:
+        n_buckets = 16 if len(multi_jsons) >= 2 else 4
+        _process_multi_token_jsons_to_shards(
+            multi_jsons,
+            out_dir=out_dir,
+            start_shard_id=next_shard_id,
+            n_hash_buckets=n_buckets,
+        )
+
+    shards = sorted(out_dir.glob("trades_part_*.parquet"))
+    if not shards:
+        return pl.DataFrame(schema=PARQUET_SCHEMA)
 
     df_all = pl.read_parquet(str(out_dir / "trades_part_*.parquet"))
-    # Deduplicate any identical token_ids across separate worker shards
-    dedup_tokens = (
-        df_all.select(["token_id", "source_file"])
-        .unique(subset=["token_id"], keep="first", maintain_order=True)
-    )
-    df_clean = df_all.join(dedup_tokens, on=["token_id", "source_file"], how="inner")
-    if df_clean.height != df_all.height:
-        for old_shard in out_dir.glob("trades_part_*.parquet"):
-            old_shard.unlink()
-        df_clean.write_parquet(out_dir / "trades_part_0000.parquet", compression="zstd", compression_level=3)
-    return df_clean
+    if not multi_jsons:
+        # Deduplicate any identical token_ids across separate single-token worker shards
+        dedup_tokens = (
+            df_all.select(["token_id", "source_file"])
+            .unique(subset=["token_id"], keep="first", maintain_order=True)
+        )
+        df_clean = df_all.join(dedup_tokens, on=["token_id", "source_file"], how="inner")
+        if df_clean.height != df_all.height:
+            for old_shard in out_dir.glob("trades_part_*.parquet"):
+                old_shard.unlink()
+            df_clean.write_parquet(out_dir / "trades_part_0000.parquet", compression="zstd", compression_level=3)
+        return df_clean
+    return df_all
 
 
 EARLY_WINDOW_FEATURE_COLUMNS: Tuple[str, ...] = (
