@@ -22,6 +22,12 @@ from src.config import (
     MIGRATION_MIN_TOKENS_UI,
     MIN_PRICE_UPDATE_SOL,
     MIN_PRICE_UPDATE_TOKENS_UI,
+    PUMPFUN_ADDRESS_SUFFIX,
+    PUMPFUN_INNER_MAX_PRICE_SOL_PER_M,
+    PUMPFUN_INNER_MIN_PRICE_SOL_PER_M,
+    PUMPFUN_MAX_MINT_SUPPLY_UI,
+    PUMPFUN_MAX_SINGLE_SWAP_SOL,
+    PUMPFUN_MIN_MINT_SUPPLY_UI,
     PUMPFUN_SWAP_FEE_RATE,
     PUMPFUN_VIRTUAL_SOL_INIT,
     PUMPFUN_VIRTUAL_TOKENS_INIT_M,
@@ -496,15 +502,21 @@ def _parse_one_multi_token_file_to_chunks(
 
     def _append_row(row: Dict[str, Any], source_name: str, seq_val: int) -> None:
         tid = str(row.get("token_address") or "").strip()
-        if not tid:
+        # Strictly retain only canonical Pump.fun tokens (...pump)
+        if not tid or not tid.endswith(PUMPFUN_ADDRESS_SUFFIX):
+            return
+        tt_val = _parse_int_clean(row.get("trade_type"), default=0)
+        sol_val = float(_parse_int_clean(row.get("amount_coin"), default=0)) / LAMPORTS_PER_SOL
+        # Reject non-SOL quote / decimal-corrupted swap rows
+        if tt_val in (TRADE_TYPE_BUY, TRADE_TYPE_SELL) and sol_val > PUMPFUN_MAX_SINGLE_SWAP_SOL:
             return
         buf["token_id"].append(tid)
         buf["source_file"].append(source_name)
-        buf["trade_type"].append(_parse_int_clean(row.get("trade_type"), default=0))
+        buf["trade_type"].append(tt_val)
         buf["block_id"].append(_parse_int_clean(row.get("block_id"), default=0))
         buf["block_time"].append(_parse_int_clean(row.get("block_time"), default=0))
         buf["seq_order"].append(seq_val)
-        buf["sol_amount"].append(float(_parse_int_clean(row.get("amount_coin"), default=0)) / LAMPORTS_PER_SOL)
+        buf["sol_amount"].append(sol_val)
         buf["token_amount"].append(float(_parse_int_clean(row.get("amount_token"), default=0)) / TOKEN_DECIMALS_FACTOR)
         buf["gas_lamports"].append(_parse_int_clean(row.get("gas"), default=0))
         buf["caller"].append(str(row.get("caller") or "").strip())
@@ -609,6 +621,30 @@ def _reconstruct_bucket_worker(
                 if r["ori_sender"] and r["ori_sender"] != "0x0":
                     dev_wallet = r["ori_sender"]
                 minted_supply_ui = max(minted_supply_ui, r["token_amount"])
+
+        # Guard 1: If genesis mint present, enforce standard 1B Pump.fun token supply
+        if has_genesis_mint and not (
+            PUMPFUN_MIN_MINT_SUPPLY_UI <= minted_supply_ui <= PUMPFUN_MAX_MINT_SUPPLY_UI
+        ):
+            continue
+
+        # Guard 2: Verify opening swap price lies on the Pump.fun inner bonding curve
+        # (excludes old already-graduated Raydium/PumpSwap AMM ...pump tokens trading >0.55 or dumped <0.020 SOL/M)
+        sorted_swaps = sorted(
+            (
+                r
+                for r in recs
+                if r["trade_type"] in (TRADE_TYPE_BUY, TRADE_TYPE_SELL)
+                and r["sol_amount"] >= MIN_PRICE_UPDATE_SOL
+                and r["token_amount"] >= MIN_PRICE_UPDATE_TOKENS_UI
+            ),
+            key=lambda x: (x["block_id"], x["seq_order"]),
+        )
+        if sorted_swaps:
+            first_p = sorted_swaps[0]["sol_amount"] / (sorted_swaps[0]["token_amount"] / 1_000_000.0)
+            if not (PUMPFUN_INNER_MIN_PRICE_SOL_PER_M <= first_p <= PUMPFUN_INNER_MAX_PRICE_SOL_PER_M):
+                continue
+
         out_rows.extend(
             _reconstruct_token_events(
                 parsed=recs,

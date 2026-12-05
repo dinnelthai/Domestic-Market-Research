@@ -21,6 +21,14 @@ PUMPFUN_REAL_CURVE_TOKENS_M: float = 793.1      # ~793.1M UI tokens sold on curv
 GRADUATION_SOL_BENCHMARK: float = 85.0          # ~85 SOL net inflow for 100% graduation
 PUMPFUN_SWAP_FEE_RATE: float = 0.01             # ~1% protocol swap fee on SOL leg
 
+# Pure Pump.fun Inner-Pool Ingestion Guards (purges non-Pump tokens & old outer-pool AMM tokens)
+PUMPFUN_ADDRESS_SUFFIX: str = "pump"
+PUMPFUN_MIN_MINT_SUPPLY_UI: float = 900_000_000.0
+PUMPFUN_MAX_MINT_SUPPLY_UI: float = 1_100_000_000.0
+PUMPFUN_INNER_MIN_PRICE_SOL_PER_M: float = 0.020   # theoretical curve floor ~0.0279 SOL/M
+PUMPFUN_INNER_MAX_PRICE_SOL_PER_M: float = 0.550   # theoretical graduation ceiling ~0.41 SOL/M
+PUMPFUN_MAX_SINGLE_SWAP_SOL: float = 120.0         # rejects non-SOL/USDC decimal-mismatched rows
+
 # Trade Type Enum Definitions
 TRADE_TYPE_BUY: int = 1
 TRADE_TYPE_SELL: int = 2

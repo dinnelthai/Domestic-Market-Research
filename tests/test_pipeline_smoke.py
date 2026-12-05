@@ -408,13 +408,19 @@ def test_multi_token_query_result_streaming_etl(tmp_path: Path) -> None:
     row_b1["token_address"] = "TokB2222pump"
     row_b1["launch_datetime"] = ""
 
+    # Contamination rows that MUST be filtered out: non-pump token + old outer-pool AMM pump token (p0 = 5.0 SOL/M)
+    row_non_pump = _make_row("1", 500_003, 1_796_494_005, 500_000_000_000, 10_000_000_000, 5000, "WhaleJupSOL1111")
+    row_non_pump["token_address"] = "jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v"
+    row_old_amm = _make_row("1", 500_004, 1_796_494_006, 5_000_000_000, 1_000_000_000_000, 5000, "OuterTrader1111")
+    row_old_amm["token_address"] = "OldGraduatedOuterPoolpump"
+
     # Write as line-delimited JSON array split across 2 files with an overlapping duplicate row
     (raw_dir / "query_result_part1.json").write_text(
-        "[\n" + json.dumps(row_a2) + ",\n" + json.dumps(row_a1) + "\n]\n",
+        "[\n" + json.dumps(row_a2) + ",\n" + json.dumps(row_a1) + ",\n" + json.dumps(row_non_pump) + "\n]\n",
         encoding="utf-8",
     )
     (raw_dir / "query_result_part2.json").write_text(
-        "[\n" + json.dumps(row_b1) + ",\n" + json.dumps(row_a2) + "\n]\n",
+        "[\n" + json.dumps(row_b1) + ",\n" + json.dumps(row_a2) + ",\n" + json.dumps(row_old_amm) + "\n]\n",
         encoding="utf-8",
     )
 
