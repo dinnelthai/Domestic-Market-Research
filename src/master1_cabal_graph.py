@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Set, Tuple
 
 # Enable GPU-accelerated Louvain on Colab A100 when nx-cugraph is installed; transparent CPU fallback
 os.environ.setdefault("NX_CUGRAPH_AUTOCONFIG", "True")
@@ -33,6 +33,7 @@ def build_master1_cabal_tags(
     trades_df: pl.DataFrame,
     output_path: str | Path | None = None,
     min_cluster_size: int = 3,
+    min_co_tokens: int = 2,
     max_bucket_wallets: int = 80,
     louvain_resolution: float = 1.0,
 ) -> pl.DataFrame:
@@ -44,9 +45,17 @@ def build_master1_cabal_tags(
             empty_df.write_parquet(output_path, compression="zstd")
         return empty_df
 
-    # 1. Filter out MEV sandwich vanity prefixes, default gas values, and non-swap events (Spec 3.1)
+    inner_df = (
+        trades_df.filter(~pl.col("is_outer_pool"))
+        if "is_outer_pool" in trades_df.columns
+        else trades_df
+    )
+    n_total_tokens = inner_df["token_id"].n_unique() if inner_df.height > 0 else 0
+    eff_min_co_tokens = min_co_tokens if n_total_tokens >= 4 else 1
+
+    # 1. Filter out MEV sandwich vanity prefixes, default/preset gas values, and non-swap events (Spec 3.1)
     candidates = (
-        trades_df.filter(
+        inner_df.filter(
             pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
             & (~pl.col("is_mev_bot"))
             & (~pl.col("is_default_gas"))
@@ -97,6 +106,7 @@ def build_master1_cabal_tags(
                 pl.len().cast(pl.Int64).alias("co_sync_events"),
             ]
         )
+        .filter(pl.col("co_tokens") >= eff_min_co_tokens)
     )
 
     if pairs.height == 0:
@@ -157,7 +167,7 @@ def build_master1_cabal_tags(
     members_df = pl.DataFrame(membership_rows)
 
     # 4. Aggregate historical behavior per wallet & cabal across all inner-pool trades
-    swaps = trades_df.filter(pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL]))
+    swaps = inner_df.filter(pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL]))
     cabal_swaps = swaps.join(
         members_df.select(["wallet", "cabal_id"]),
         left_on="trader_wallet",
@@ -230,3 +240,99 @@ def build_master1_cabal_tags(
         result.write_parquet(out, compression="zstd")
 
     return result
+
+
+def compute_out_of_sample_rugger_wallets_by_token(
+    trades_df: pl.DataFrame,
+    master1_df: pl.DataFrame | None,
+) -> Dict[str, Set[str]]:
+    """Compute strictly out-of-sample SERIAL_RUGGER wallet sets per target token (zero target leakage).
+
+    For each target token T:
+      1. Prefer strictly historical tokens whose inner-pool completed BEFORE T.start_time.
+      2. If no strictly prior token exists for a cabal (e.g. concurrent batch), use Leave-One-Token-Out (all tokens != T).
+      A cabal is flagged SERIAL_RUGGER for token T iff its out-of-sample grad_rate < 0.15 and offload_ratio > 0.85.
+    """
+    if master1_df is None or master1_df.height == 0 or trades_df.height == 0:
+        return {}
+
+    inner_df = (
+        trades_df.filter(~pl.col("is_outer_pool"))
+        if "is_outer_pool" in trades_df.columns
+        else trades_df
+    )
+    swaps = inner_df.filter(pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL]))
+    if swaps.height == 0:
+        return {}
+
+    token_times = dict(
+        inner_df.group_by("token_id")
+        .agg(
+            [
+                pl.col("start_time").min().alias("t_start"),
+                pl.col("block_time").max().alias("t_end"),
+            ]
+        )
+        .select(["token_id", pl.struct(["t_start", "t_end"])])
+        .iter_rows()
+    )
+
+    cabal_members: Dict[str, Set[str]] = {}
+    for r in master1_df.select(["cabal_id", "wallet"]).iter_rows(named=True):
+        cabal_members.setdefault(str(r["cabal_id"]), set()).add(str(r["wallet"]))
+
+    cabal_tok_stats = (
+        swaps.join(
+            master1_df.select(["wallet", "cabal_id"]),
+            left_on="trader_wallet",
+            right_on="wallet",
+            how="inner",
+        )
+        .group_by(["cabal_id", "token_id"])
+        .agg(
+            [
+                pl.col("is_graduated").max().cast(pl.Float64).alias("is_grad"),
+                (
+                    pl.when(pl.col("trade_type") == TRADE_TYPE_SELL)
+                    .then(pl.col("token_amount"))
+                    .otherwise(0.0)
+                    .sum()
+                    / (
+                        pl.when(pl.col("trade_type") == TRADE_TYPE_BUY)
+                        .then(pl.col("token_amount"))
+                        .otherwise(0.0)
+                        .sum()
+                        + 1.0
+                    )
+                )
+                .clip(0.0, 1.5)
+                .alias("offload"),
+            ]
+        )
+    )
+
+    by_cabal: Dict[str, List[Tuple[str, int, float, float]]] = {}
+    for r in cabal_tok_stats.iter_rows(named=True):
+        tid = str(r["token_id"])
+        t_end = int(token_times.get(tid, {"t_end": 0})["t_end"])
+        by_cabal.setdefault(str(r["cabal_id"]), []).append(
+            (tid, t_end, float(r["is_grad"]), float(r["offload"]))
+        )
+
+    oos_ruggers: Dict[str, Set[str]] = {tid: set() for tid in token_times}
+    for tid, tinfo in token_times.items():
+        t_start = int(tinfo["t_start"])
+        for cid, hist in by_cabal.items():
+            # Strictly prior completed tokens
+            prior = [(g, off) for (other_tid, other_end, g, off) in hist if other_tid != tid and other_end <= t_start]
+            if not prior:
+                # Leave-One-Token-Out fallback when sample timestamps overlap
+                prior = [(g, off) for (other_tid, _, g, off) in hist if other_tid != tid]
+            if not prior:
+                continue
+            avg_g = sum(x[0] for x in prior) / len(prior)
+            avg_off = sum(x[1] for x in prior) / len(prior)
+            if avg_g < 0.15 and avg_off > 0.85:
+                oos_ruggers[tid].update(cabal_members.get(cid, set()))
+
+    return oos_ruggers

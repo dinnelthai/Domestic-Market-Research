@@ -128,29 +128,24 @@ def _np_to_tensor(arr: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
         return torch.tensor(arr.tolist(), dtype=dtype)
 
 
-def _train_and_extract_embeddings(
-    x_arr: np.ndarray,
-    m_arr: np.ndarray,
-    y_arr: np.ndarray,
-    epochs: int = 25,
-    batch_size: int = 64,
-    seed: int = 42,
-) -> Tuple[np.ndarray, np.ndarray]:
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def _fit_single_encoder(
+    x_tr: np.ndarray,
+    m_tr: np.ndarray,
+    y_tr: np.ndarray,
+    epochs: int,
+    batch_size: int,
+    device: torch.device,
+) -> Tuple[ScriptFingerprintTransformer, bool]:
     model = ScriptFingerprintTransformer().to(device)
-
-    x_t = _np_to_tensor(x_arr, torch.float32)
-    m_t = _np_to_tensor(m_arr, torch.bool)
-    y_t = _np_to_tensor(y_arr, torch.float32)
+    x_t = _np_to_tensor(x_tr, torch.float32)
+    m_t = _np_to_tensor(m_tr, torch.bool)
+    y_t = _np_to_tensor(y_tr, torch.float32)
 
     dataset = TensorDataset(x_t, m_t, y_t)
-    loader = DataLoader(dataset, batch_size=min(batch_size, max(1, len(x_arr))), shuffle=True)
+    loader = DataLoader(dataset, batch_size=min(batch_size, max(1, len(x_tr))), shuffle=True)
 
-    n_pos = float((y_arr > 0.5).sum())
-    n_neg = float((y_arr <= 0.5).sum())
+    n_pos = float((y_tr > 0.5).sum())
+    n_neg = float((y_tr <= 0.5).sum())
     has_two_classes = n_pos > 0 and n_neg > 0
 
     pos_weight = torch.tensor([max(0.2, min(10.0, n_neg / max(1.0, n_pos)))], device=device)
@@ -171,30 +166,64 @@ def _train_and_extract_embeddings(
             seq_mean_target = (bx * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1.0)
             loss_recon = mse(recon, seq_mean_target)
 
-            if has_two_classes:
-                loss = bce(logits, by) + 0.25 * loss_recon
-            else:
-                loss = loss_recon
+            loss = (bce(logits, by) + 0.25 * loss_recon) if has_two_classes else loss_recon
             loss.backward()
             optimizer.step()
 
     model.eval()
+    return model, has_two_classes
+
+
+def _train_and_extract_embeddings(
+    x_arr: np.ndarray,
+    m_arr: np.ndarray,
+    y_arr: np.ndarray,
+    epochs: int = 25,
+    batch_size: int = 64,
+    seed: int = 42,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Extract aligned 16D embeddings and strictly Out-of-Fold (OOF) graduation probabilities."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    n_samples = len(x_arr)
+    y_int = (y_arr > 0.5).astype(np.int64)
+    n_pos = int((y_int == 1).sum())
+    n_neg = int((y_int == 0).sum())
+
+    # 1. Out-of-Fold probability estimation to prevent in-sample memorization
+    oof_probs = np.full(n_samples, float(y_arr.mean()) if n_samples > 0 else 0.5, dtype=np.float32)
+    if n_samples >= 4 and n_pos >= 2 and n_neg >= 2:
+        from sklearn.model_selection import StratifiedKFold
+
+        n_splits = min(5, n_pos, n_neg)
+        skf = StratifiedKFold(n_splits=max(2, n_splits), shuffle=True, random_state=seed)
+        oof_epochs = max(4, epochs // 2)
+        for tr_idx, va_idx in skf.split(x_arr, y_int):
+            fold_model, fold_two_cls = _fit_single_encoder(
+                x_arr[tr_idx], m_arr[tr_idx], y_arr[tr_idx], epochs=oof_epochs, batch_size=batch_size, device=device
+            )
+            if fold_two_cls:
+                with torch.no_grad():
+                    vx = _np_to_tensor(x_arr[va_idx], torch.float32).to(device)
+                    vm = _np_to_tensor(m_arr[va_idx], torch.bool).to(device)
+                    _, vlogits, _ = fold_model(vx, vm)
+                    oof_probs[va_idx] = np.asarray(torch.sigmoid(vlogits).cpu().tolist(), dtype=np.float32)
+
+    # 2. Fit unified encoder for consistent 16D embedding coordinate space
+    full_model, _ = _fit_single_encoder(x_arr, m_arr, y_arr, epochs=epochs, batch_size=batch_size, device=device)
     embs: List[np.ndarray] = []
-    probs: List[np.ndarray] = []
-    infer_loader = DataLoader(dataset, batch_size=256, shuffle=False)
+    infer_ds = TensorDataset(_np_to_tensor(x_arr, torch.float32), _np_to_tensor(m_arr, torch.bool))
+    infer_loader = DataLoader(infer_ds, batch_size=256, shuffle=False)
     with torch.no_grad():
-        for bx, bm, _ in infer_loader:
+        for bx, bm in infer_loader:
             bx = bx.to(device)
             bm = bm.to(device)
-            emb, logits, _ = model(bx, bm)
+            emb, _, _ = full_model(bx, bm)
             embs.append(np.asarray(emb.cpu().tolist(), dtype=np.float32))
-            if has_two_classes:
-                probs.append(np.asarray(torch.sigmoid(logits).cpu().tolist(), dtype=np.float32))
-            else:
-                base_p = float(y_arr.mean()) if len(y_arr) > 0 else 0.5
-                probs.append(np.full(emb.shape[0], base_p, dtype=np.float32))
 
-    return np.vstack(embs), np.concatenate(probs)
+    return np.vstack(embs), oof_probs
 
 
 def build_master2_script_purity(
@@ -218,7 +247,12 @@ def build_master2_script_purity(
         *emb_cols,
     ]
 
-    swaps = trades_df.filter(pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL]))
+    inner_df = (
+        trades_df.filter(~pl.col("is_outer_pool"))
+        if "is_outer_pool" in trades_df.columns
+        else trades_df
+    )
+    swaps = inner_df.filter(pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL]))
     if swaps.height == 0:
         empty = pl.DataFrame({c: [] for c in base_cols})
         if output_path is not None:

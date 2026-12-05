@@ -9,6 +9,7 @@ import numpy as np
 import polars as pl
 
 from src.config import (
+    MAX_INNER_RETURN_CLIP_PCT,
     PUMPFUN_SWAP_FEE_RATE,
     STANDARD_MINT_SUPPLY_UI,
     TRADE_TYPE_BUY,
@@ -38,7 +39,12 @@ def build_master4_exit_calibration(
         "peak_collapsed_within_10_swaps",
     ]
 
-    swaps = trades_df.filter(
+    inner_df = (
+        trades_df.filter((~pl.col("is_outer_pool")) & pl.col("is_valid_swap"))
+        if {"is_outer_pool", "is_valid_swap"}.issubset(trades_df.columns)
+        else trades_df
+    )
+    swaps = inner_df.filter(
         pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
         & (pl.col("price_sol_per_m") > 0)
     ).sort(["token_id", "tx_idx"])
@@ -120,9 +126,13 @@ def build_master4_exit_calibration(
                     win_end = min(n, i + 11)
                     near_min = float(np.min(prices[i:win_end]))
 
-                    rem_upside = max(0.0, ((f_max - trig_p) / trig_p) * 100.0)
-                    hold_ret = (((terminal_price * fee_mult) - trig_p) / trig_p) * 100.0
-                    max_dd = min(0.0, ((f_min - trig_p) / trig_p) * 100.0)
+                    rem_upside = float(
+                        np.clip(((f_max - trig_p) / trig_p) * 100.0, 0.0, MAX_INNER_RETURN_CLIP_PCT)
+                    )
+                    hold_ret = float(
+                        np.clip((((terminal_price * fee_mult) - trig_p) / trig_p) * 100.0, -99.0, MAX_INNER_RETURN_CLIP_PCT)
+                    )
+                    max_dd = float(np.clip(((f_min - trig_p) / trig_p) * 100.0, -99.9, 0.0))
                     collapsed_10 = bool(near_min <= trig_p * 0.72)
 
                     events.append(
@@ -176,7 +186,12 @@ def build_master4_cook_ignition_recipes(
         "retail_leverage_multiplier",
     ]
 
-    swaps = trades_df.filter(
+    inner_df = (
+        trades_df.filter((~pl.col("is_outer_pool")) & pl.col("is_valid_swap"))
+        if {"is_outer_pool", "is_valid_swap"}.issubset(trades_df.columns)
+        else trades_df
+    )
+    swaps = inner_df.filter(
         pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
     ).sort(["token_id", "tx_idx"])
 

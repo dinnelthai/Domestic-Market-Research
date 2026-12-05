@@ -178,6 +178,19 @@ def _build_synthetic_token_file(
                 launch_time=lt_str,
             )
         )
+        # Post-graduation outer-pool AMM trade (MUST be isolated as is_outer_pool == True!)
+        chronological.append(
+            _make_row(
+                trade_type="1",
+                block_id=b0 + 95,
+                block_time=t0 + 190,
+                sol_lamports=5_000_000_000,
+                token_raw=7_000_000_000_000,
+                gas=555000,
+                ori_sender=f"OuterPoolBuyer_{token_ca[:8]}111111111111111",
+                launch_time=lt_str,
+            )
+        )
 
     # Export in reverse-chronological order just like raw Solana indexer JSON dumps
     raw_reverse = list(reversed(chronological))
@@ -294,6 +307,9 @@ def test_end_to_end_pipeline_and_zero_leakage(tmp_path: Path) -> None:
     modes_m3 = set(m3_df["exec_mode"].to_list())
     assert "auto_1_2_slots" in modes_m3
     assert "manual_5_8_slots" in modes_m3
+    assert all(-100.0 <= v <= 1500.0 for v in m3_df["mean_net_ev_pct"].to_list())
+    assert trades_df.filter(trades_df["is_outer_pool"]).height == 3
+    assert all(c >= 2 for c in m1_df["co_tokens_max"].to_list())
 
     # 5. Master Table 4: Dynamic Exit Calibration & Cook Ignition Recipes
     m4_exit, m4_cook = build_master4_all(trades_df, master_tables_dir=m_dir)

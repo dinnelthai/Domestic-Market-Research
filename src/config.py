@@ -62,12 +62,35 @@ DEFAULT_GAS_LAMPORTS: FrozenSet[int] = frozenset(
     {
         5000,
         9000,
+        10000,
         15000,
         20000,
+        25000,
         105000,
+        155000,
+        305000,
+        505000,
+        555000,
         1005000,
+        3005000,
+        5005000,
     }
 )
+
+# Minimum swap size to update market price (prevents 1-2 atomic-unit residual dust spikes)
+MIN_PRICE_UPDATE_SOL: float = 0.001
+MIN_PRICE_UPDATE_TOKENS_UI: float = 100.0
+MAX_INNER_RETURN_CLIP_PCT: float = 1500.0
+
+
+def is_default_or_preset_gas(gas_lamports: int) -> bool:
+    """Return True if gas matches default base fees or round 5,000-lamport trading terminal presets."""
+    if gas_lamports <= 5000 or gas_lamports in DEFAULT_GAS_LAMPORTS:
+        return True
+    # Trading terminals (GMGN/BullX/Photon/Axiom) add round priority/Jito tips in multiples of 5,000 lamports
+    if gas_lamports % 5000 == 0 or (gas_lamports - 5000) % 5000 == 0:
+        return True
+    return False
 
 # ==============================================================================
 # 3. Dual-Mode Execution Latency & Slippage Calibration Parameters (Spec 3.3)

@@ -15,12 +15,13 @@ import orjson
 import polars as pl
 
 from src.config import (
-    DEFAULT_GAS_LAMPORTS,
     GRADUATION_SOL_BENCHMARK,
     KNOWN_MIGRATION_AUTHORITIES,
     KNOWN_NON_MIGRATION_RECEIVERS,
     LAMPORTS_PER_SOL,
     MIGRATION_MIN_TOKENS_UI,
+    MIN_PRICE_UPDATE_SOL,
+    MIN_PRICE_UPDATE_TOKENS_UI,
     PUMPFUN_SWAP_FEE_RATE,
     PUMPFUN_VIRTUAL_SOL_INIT,
     PUMPFUN_VIRTUAL_TOKENS_INIT_M,
@@ -30,6 +31,7 @@ from src.config import (
     TRADE_TYPE_SELL,
     TOKEN_DECIMALS_FACTOR,
     assert_no_leakage_columns,
+    is_default_or_preset_gas,
     is_vanity_mev_wallet,
 )
 
@@ -185,7 +187,11 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
     max_raw_net_sol = 0.0
     for r in parsed:
         tt = r["trade_type"]
-        if tt in (TRADE_TYPE_BUY, TRADE_TYPE_SELL) and r["token_amount"] > 0:
+        if (
+            tt in (TRADE_TYPE_BUY, TRADE_TYPE_SELL)
+            and r["token_amount"] >= MIN_PRICE_UPDATE_TOKENS_UI
+            and r["sol_amount"] >= MIN_PRICE_UPDATE_SOL
+        ):
             p = r["sol_amount"] / (r["token_amount"] / 1_000_000.0)
             if first_swap_price <= 0.0 and p > 0.0:
                 first_swap_price = p
@@ -239,11 +245,13 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
             grad_slot = r["block_id"] if grad_slot < 0 else max(grad_slot, r["block_id"])
 
     # Second pass: reconstruct tick-by-tick bonding curve state & VWAP
+    # Strictly isolate post-migration outer-pool AMM trades (is_outer_pool = True)
     cum_net_sol = opening_sol_offset
     cum_buy_sol = 0.0
     cum_buy_tokens_m = 0.0
     last_price = first_swap_price if first_swap_price > 0 else 0.028
     prev_slot = start_slot
+    migration_seen = False
 
     enriched: List[Dict[str, Any]] = []
     for tx_idx, r in enumerate(parsed):
@@ -251,30 +259,6 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
         sol = r["sol_amount"]
         tok = r["token_amount"]
         tok_m = tok / 1_000_000.0
-
-        is_swap = tt in (TRADE_TYPE_BUY, TRADE_TYPE_SELL) and tok_m > 0 and sol >= 0.0005
-        if is_swap:
-            price_sol_per_m = sol / tok_m
-            last_price = price_sol_per_m
-        else:
-            price_sol_per_m = last_price
-
-        if tt == TRADE_TYPE_BUY:
-            cum_net_sol = max(0.0, cum_net_sol + sol * (1.0 - PUMPFUN_SWAP_FEE_RATE))
-            cum_buy_sol += sol
-            cum_buy_tokens_m += tok_m
-        elif tt == TRADE_TYPE_SELL:
-            cum_net_sol = max(0.0, cum_net_sol - sol / (1.0 - PUMPFUN_SWAP_FEE_RATE))
-
-        curve_pct = min(100.0, max(0.0, (cum_net_sol / GRADUATION_SOL_BENCHMARK) * 100.0))
-        live_vwap = (cum_buy_sol / cum_buy_tokens_m) if cum_buy_tokens_m > 1e-9 else price_sol_per_m
-
-        slot_delta = max(0, r["block_id"] - prev_slot) if tx_idx > 0 else 0
-        prev_slot = r["block_id"]
-
-        trader_wallet = r["ori_sender"] if r["ori_sender"] and r["ori_sender"] != "0x0" else r["caller"]
-        mev_flag = is_vanity_mev_wallet(trader_wallet) or is_vanity_mev_wallet(r["caller"])
-        default_gas_flag = r["gas_lamports"] in DEFAULT_GAS_LAMPORTS
 
         is_mig_event = (
             1
@@ -289,6 +273,52 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
             )
             else 0
         )
+
+        is_outer_pool = bool(
+            migration_seen or (grad_slot > 0 and r["block_id"] > grad_slot)
+        )
+        if is_mig_event == 1:
+            migration_seen = True
+
+        is_valid_price_swap = (
+            tt in (TRADE_TYPE_BUY, TRADE_TYPE_SELL)
+            and tok >= MIN_PRICE_UPDATE_TOKENS_UI
+            and sol >= MIN_PRICE_UPDATE_SOL
+        )
+        if is_valid_price_swap:
+            raw_p = sol / tok_m
+            # Guard against anomalous partial-fill / router residual price glitches (>20x single-tick jump on inner curve)
+            if (not is_outer_pool) and last_price > 0 and (raw_p > last_price * 20.0 or raw_p < last_price / 20.0):
+                price_sol_per_m = last_price
+                is_valid_price_swap = False
+            else:
+                price_sol_per_m = raw_p
+                last_price = price_sol_per_m
+        else:
+            price_sol_per_m = last_price
+
+        if not is_outer_pool:
+            if tt == TRADE_TYPE_BUY:
+                cum_net_sol = max(0.0, cum_net_sol + sol * (1.0 - PUMPFUN_SWAP_FEE_RATE))
+                if is_valid_price_swap:
+                    cum_buy_sol += sol
+                    cum_buy_tokens_m += tok_m
+            elif tt == TRADE_TYPE_SELL:
+                cum_net_sol = max(0.0, cum_net_sol - sol / (1.0 - PUMPFUN_SWAP_FEE_RATE))
+
+        curve_pct = (
+            100.0
+            if is_outer_pool
+            else min(100.0, max(0.0, (cum_net_sol / GRADUATION_SOL_BENCHMARK) * 100.0))
+        )
+        live_vwap = (cum_buy_sol / cum_buy_tokens_m) if cum_buy_tokens_m > 1e-9 else price_sol_per_m
+
+        slot_delta = max(0, r["block_id"] - prev_slot) if tx_idx > 0 else 0
+        prev_slot = r["block_id"]
+
+        trader_wallet = r["ori_sender"] if r["ori_sender"] and r["ori_sender"] != "0x0" else r["caller"]
+        mev_flag = is_vanity_mev_wallet(trader_wallet) or is_vanity_mev_wallet(r["caller"])
+        default_gas_flag = is_default_or_preset_gas(r["gas_lamports"])
 
         enriched.append(
             {
@@ -306,6 +336,8 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
                 "elapsed_sec": max(0, r["block_time"] - start_time),
                 "trade_type": tt,
                 "is_migration_tx": is_mig_event,
+                "is_outer_pool": is_outer_pool,
+                "is_valid_swap": is_valid_price_swap,
                 "trader_wallet": trader_wallet,
                 "caller": r["caller"],
                 "receiver": r["receiver"],
@@ -342,6 +374,8 @@ PARQUET_SCHEMA: Dict[str, pl.DataType] = {
     "elapsed_sec": pl.Int64,
     "trade_type": pl.Int32,
     "is_migration_tx": pl.Int8,
+    "is_outer_pool": pl.Boolean,
+    "is_valid_swap": pl.Boolean,
     "trader_wallet": pl.Utf8,
     "caller": pl.Utf8,
     "receiver": pl.Utf8,
@@ -465,9 +499,11 @@ def extract_early_window_features(
     """Extract strictly causal early-window token features (zero future leakage) for baseline ML."""
     assert_no_leakage_columns(list(EARLY_WINDOW_FEATURE_COLUMNS))
 
-    swaps = trades_df.filter(pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])).sort(
-        ["token_id", "tx_idx"]
-    )
+    swaps = trades_df.filter(
+        (~pl.col("is_outer_pool"))
+        & pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
+        & pl.col("is_valid_swap")
+    ).sort(["token_id", "tx_idx"])
     if swaps.height == 0:
         empty_cols = ["token_id", *EARLY_WINDOW_FEATURE_COLUMNS, "is_graduated"]
         return pl.DataFrame({c: [] for c in empty_cols}), list(EARLY_WINDOW_FEATURE_COLUMNS)

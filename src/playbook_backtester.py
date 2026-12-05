@@ -11,8 +11,47 @@ from typing import Any, Dict, List, Set, Tuple
 import numpy as np
 import polars as pl
 
-from src.config import PUMPFUN_SWAP_FEE_RATE, STANDARD_MINT_SUPPLY_UI, TRADE_TYPE_BUY, TRADE_TYPE_SELL
+from src.config import (
+    MAX_INNER_RETURN_CLIP_PCT,
+    PUMPFUN_SWAP_FEE_RATE,
+    STANDARD_MINT_SUPPLY_UI,
+    TRADE_TYPE_BUY,
+    TRADE_TYPE_SELL,
+)
+from src.master1_cabal_graph import compute_out_of_sample_rugger_wallets_by_token
 from src.master3_entry_ev import compute_delayed_fill_prices_for_token
+
+
+def _extract_outer_pool_benchmarks(trades_df: pl.DataFrame) -> Dict[str, Dict[str, float]]:
+    """Extract post-graduation outer-pool AMM realized price benchmarks (strictly separated from inner curve)."""
+    if "is_outer_pool" not in trades_df.columns:
+        return {}
+    outer = trades_df.filter(
+        pl.col("is_outer_pool")
+        & pl.col("is_valid_swap")
+        & pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
+        & (pl.col("sol_amount") >= 0.01)
+        & (pl.col("token_amount") >= 500.0)
+    ).sort(["token_id", "tx_idx"])
+    if outer.height == 0:
+        return {}
+
+    out_map: Dict[str, Dict[str, float]] = {}
+    for part in outer.partition_by("token_id", maintain_order=True):
+        tid = str(part["token_id"][0])
+        ps = part["price_sol_per_m"].to_numpy()
+        p_open = float(ps[0])
+        # Filter extreme router glitches >50x opening outer price
+        valid_ps = ps[(ps >= p_open * 0.02) & (ps <= p_open * 50.0)]
+        if len(valid_ps) == 0:
+            continue
+        out_map[tid] = {
+            "outer_open_price": p_open,
+            "outer_peak_price": float(np.percentile(valid_ps, 95)) if len(valid_ps) >= 5 else float(np.max(valid_ps)),
+            "outer_end_median_price": float(np.median(valid_ps[-min(5, len(valid_ps)) :])),
+            "outer_swaps": float(len(valid_ps)),
+        }
+    return out_map
 
 
 def _precompute_token_states(
@@ -21,20 +60,24 @@ def _precompute_token_states(
     master2_df: pl.DataFrame | None = None,
 ) -> List[Dict[str, Any]]:
     """Precompute strictly causal tick-by-tick microstructure arrays per token for fast grid search."""
-    rugger_wallets: Set[str] = set()
+    oos_ruggers_by_token = compute_out_of_sample_rugger_wallets_by_token(trades_df, master1_df)
     cabal_wallets: Set[str] = set()
     if master1_df is not None and master1_df.height > 0:
         cabal_wallets = set(master1_df["wallet"].to_list())
-        rugger_wallets = set(
-            master1_df.filter(pl.col("cabal_tag") == "SERIAL_RUGGER")["wallet"].to_list()
-        )
 
     purity_lookup: Dict[str, float] = {}
     if master2_df is not None and master2_df.height > 0:
         for r in master2_df.select(["token_id", "true_turnover_purity_score"]).iter_rows(named=True):
             purity_lookup[str(r["token_id"])] = float(r["true_turnover_purity_score"])
 
-    swaps = trades_df.filter(
+    outer_benchmarks = _extract_outer_pool_benchmarks(trades_df)
+
+    inner_df = (
+        trades_df.filter((~pl.col("is_outer_pool")) & pl.col("is_valid_swap"))
+        if {"is_outer_pool", "is_valid_swap"}.issubset(trades_df.columns)
+        else trades_df
+    )
+    swaps = inner_df.filter(
         pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
         & (pl.col("price_sol_per_m") > 0)
     ).sort(["token_id", "tx_idx"])
@@ -78,6 +121,7 @@ def _precompute_token_states(
         live_purity = np.zeros(n, dtype=np.float64)
         cabal_hold_pct = np.zeros(n, dtype=np.float64)
 
+        dev_holdings: Dict[str, float] = {}
         dev_bought = 0.0
         dev_sold = 0.0
         snipe_holdings: Dict[str, float] = {}
@@ -89,7 +133,8 @@ def _precompute_token_states(
         bottom30_cum_sold = 0.0
 
         cabal_net_tokens = 0.0
-        rugger_seen_flag = dev_w in rugger_wallets
+        rugger_wallets_for_tok = oos_ruggers_by_token.get(tid, set())
+        rugger_seen_flag = dev_w in rugger_wallets_for_tok
 
         peak_curve_so_far = 0.0
         dip_min_curve = 100.0
@@ -123,7 +168,7 @@ def _precompute_token_states(
             cpct = float(curve_pcts[i])
             bid = int(block_ids[i])
 
-            if w in rugger_wallets:
+            if w in rugger_wallets_for_tok:
                 rugger_seen_flag = True
             seen_serial_rugger[i] = rugger_seen_flag
 
@@ -162,14 +207,21 @@ def _precompute_token_states(
             eff_streak = streak_pos_slots + (1 if cur_slot_net_sol > 0 else 0)
             consec_inflow_slots[i] = eff_streak
 
-            # Dev & first-3-slot snipe tracking
-            if w == dev_w:
-                if tt == TRADE_TYPE_BUY:
-                    dev_bought += tok
-                else:
-                    dev_sold += tok
-            # If dev never bought tokens on curve (0 overhang), dev dump obligation is satisfied (1.0)
-            dev_dump_ratio[i] = 1.0 if dev_bought <= 1.0 else min(1.0, dev_sold / dev_bought)
+            # Dev + Slot-0/1 bundler insider tracking
+            is_insider_buy = (w == dev_w) or (slots_since[i] <= 1 and not mevs[i] and bool(w))
+            if tt == TRADE_TYPE_BUY and is_insider_buy:
+                dev_holdings[w] = dev_holdings.get(w, 0.0) + tok
+                dev_bought += tok
+            elif tt == TRADE_TYPE_SELL and w in dev_holdings and dev_holdings[w] > 0:
+                s_dev = min(dev_holdings[w], tok)
+                dev_holdings[w] -= s_dev
+                dev_sold += s_dev
+            # For mid-stream truncated files missing genesis, infer neutral 0.80 offload once past 25% curve
+            dev_dump_ratio[i] = (
+                min(1.0, dev_sold / dev_bought)
+                if dev_bought > 1.0
+                else (1.0 if has_gen else 0.80)
+            )
 
             if slots_since[i] <= 3:
                 if tt == TRADE_TYPE_BUY and not mevs[i] and w:
@@ -281,6 +333,7 @@ def _precompute_token_states(
                 "live_purity": live_purity,
                 "cabal_hold_pct": cabal_hold_pct,
                 "static_purity": purity_lookup.get(tid, float(live_purity[-1])),
+                "outer_bench": outer_benchmarks.get(tid),
             }
         )
 
@@ -294,7 +347,7 @@ def _simulate_trade_outcome(
     stop_sol_reserve: float | None = None,
     target_curve_exit_pct: float = 95.0,
 ) -> float:
-    """Simulate realistic single-position trade PnL% after round-trip swap fees and reserve stop-loss."""
+    """Simulate realistic single-position trade PnL% with next-tick gap-down slippage and fee deduction."""
     prices = st["prices"]
     cum_sols = st["cum_sols"]
     curve_pcts = st["curve_pcts"]
@@ -304,16 +357,17 @@ def _simulate_trade_outcome(
     exit_price = float(prices[-1])
     for j in range(fill_idx + 1, n):
         if stop_sol_reserve is not None and cum_sols[j] < stop_sol_reserve:
-            exit_price = float(prices[j])
+            exit_price = float(prices[min(n - 1, j + 1)])
             break
         if curve_pcts[j] >= target_curve_exit_pct:
-            exit_price = float(prices[j])
+            exit_price = float(prices[min(n - 1, j + 1)])
             break
-        if prices[j] <= fill_price * 0.65:
-            exit_price = float(prices[j])
+        if prices[j] <= fill_price * 0.68:
+            exit_price = float(prices[min(n - 1, j + 1)])
             break
 
-    return (((exit_price * fee_mult) - fill_price) / fill_price) * 100.0
+    raw_ret = (((exit_price * fee_mult) - fill_price) / fill_price) * 100.0
+    return float(np.clip(raw_ret, -99.0, MAX_INNER_RETURN_CLIP_PCT))
 
 
 def _summarize_returns(returns: List[float], grad_flags: List[int]) -> Dict[str, Any]:
@@ -476,6 +530,8 @@ def run_playbook_lab(
     # ==========================================================================
     danger_front_run_edge: List[float] = []
     healthy_whitelist: List[Dict[str, Any]] = []
+    whitelist_outer_1_5x_hits: List[int] = []
+    whitelist_outer_peak_gains: List[float] = []
     danger_tokens_flagged = 0
 
     for st in states:
@@ -489,7 +545,10 @@ def run_playbook_lab(
             continue
 
         p_94 = float(st["prices"][dec_idx])
-        p_end = float(st["prices"][-1])
+        p_inner_end = float(st["prices"][-1])
+        ob = st.get("outer_bench")
+        p_post_grad_settle = float(ob["outer_end_median_price"]) if ob else p_inner_end
+
         cabal_pct = float(st["cabal_hold_pct"][dec_idx])
         purity = float(st["live_purity"][dec_idx])
         turnover = float(st["early_float_turnover"][dec_idx])
@@ -499,11 +558,22 @@ def run_playbook_lab(
 
         if is_danger:
             danger_tokens_flagged += 1
-            # Positive edge means exiting 100% at 93%-96% avoided terminal slippage/dump vs holding
-            edge_pct = ((p_94 - p_end) / max(1e-9, p_94)) * 100.0
+            # Compare exiting at 93%-96% inner curve vs holding into graduation / outer-pool settlement
+            edge_pct = float(np.clip(((p_94 - p_post_grad_settle) / max(1e-9, p_94)) * 100.0, -100.0, 100.0))
             danger_front_run_edge.append(edge_pct)
 
         if is_healthy and st["is_graduated"] == 1:
+            outer_peak_gain_pct = None
+            hit_1_5x = None
+            if ob and p_inner_end > 0:
+                outer_peak_gain_pct = round(
+                    float(np.clip(((ob["outer_peak_price"] - p_inner_end) / p_inner_end) * 100.0, -95.0, 2000.0)),
+                    2,
+                )
+                hit_1_5x = int(ob["outer_peak_price"] >= p_inner_end * 1.50)
+                whitelist_outer_1_5x_hits.append(hit_1_5x)
+                whitelist_outer_peak_gains.append(outer_peak_gain_pct)
+
             healthy_whitelist.append(
                 {
                     "token_id": st["token_id"],
@@ -512,12 +582,16 @@ def run_playbook_lab(
                     "live_purity_score": round(purity, 2),
                     "cabal_hold_pct": round(cabal_pct, 2),
                     "recommended_inner_sell_pct": 55,
+                    "realized_outer_peak_gain_pct": outer_peak_gain_pct,
+                    "hit_outer_1_5x": hit_1_5x,
                 }
             )
 
     def _pick_best(grid: List[Dict[str, Any]], mode_key: str) -> Dict[str, Any]:
-        with_trades = [g for g in grid if g[mode_key]["trades"] > 0]
-        pool = with_trades if with_trades else grid
+        max_tr = max((g[mode_key]["trades"] for g in grid), default=0)
+        min_req = min(5, max_tr) if max_tr >= 3 else 1
+        eligible = [g for g in grid if g[mode_key]["trades"] >= min_req]
+        pool = eligible if eligible else ([g for g in grid if g[mode_key]["trades"] > 0] or grid)
         return max(
             pool,
             key=lambda g: (
@@ -548,6 +622,13 @@ def run_playbook_lab(
             "purity_score_min": 65.0,
             "action": "SELL_55_PCT_PRINCIPAL_KEEP_45_PCT_FOR_OUTER_1_5_WAVE",
             "outer_1_5_whitelist_count": len(healthy_whitelist),
+            "outer_verified_sample_count": len(whitelist_outer_1_5x_hits),
+            "outer_1_5x_realized_hit_rate": round(
+                float(np.mean(whitelist_outer_1_5x_hits)) if whitelist_outer_1_5x_hits else 0.0, 4
+            ),
+            "outer_median_peak_gain_pct": round(
+                float(np.median(whitelist_outer_peak_gains)) if whitelist_outer_peak_gains else 0.0, 2
+            ),
             "outer_1_5_whitelist": healthy_whitelist[:50],
         },
     }

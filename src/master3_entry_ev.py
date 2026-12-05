@@ -13,6 +13,7 @@ from src.config import (
     AUTO_BOT_MIN_TRADE_OFFSET,
     AUTO_BOT_SLOT_DELAY_RANGE,
     MANUAL_TRADER_SLOT_DELAY_RANGE,
+    MAX_INNER_RETURN_CLIP_PCT,
     PUMPFUN_SWAP_FEE_RATE,
     TRADE_TYPE_BUY,
     TRADE_TYPE_SELL,
@@ -99,12 +100,45 @@ def compute_delayed_fill_prices_for_token(
     return auto_fill, auto_idx, manual_fill, manual_idx
 
 
+def _simulate_unified_causal_exit(
+    prices: np.ndarray,
+    curve_pcts: np.ndarray,
+    f_idx: int,
+    f_price: float,
+) -> float:
+    """Strictly causal unified exit rule (identical state machine for graduated and dead pools).
+
+    No lookahead `is_graduated` branching and no artificial stop-loss price floor:
+      - Take profit at next tradeable swap once curve_pct >= 96.0%;
+      - Hard stop-loss (-30%) or trailing profit lock (after +60% gain, -25% pullback from running peak)
+        filled at the ACTUAL next tradeable swap price (preserving full gap-down slippage);
+      - Otherwise liquidate at the final inner-pool swap price.
+    """
+    n = len(prices)
+    run_peak = f_price
+    for j in range(f_idx + 1, n):
+        pj = float(prices[j])
+        run_peak = max(run_peak, pj)
+        if curve_pcts[j] >= 96.0:
+            return float(prices[min(n - 1, j + 1)])
+        if pj <= f_price * 0.70:
+            return float(prices[min(n - 1, j + 1)])
+        if run_peak >= f_price * 1.60 and pj <= run_peak * 0.75:
+            return float(prices[min(n - 1, j + 1)])
+    return float(prices[-1])
+
+
 def build_master3_entry_ev_matrix(
     trades_df: pl.DataFrame,
     output_path: str | Path | None = None,
 ) -> pl.DataFrame:
     """Build Master Table 3: Curve Progress (10% buckets) x Above-VWAP x Dual-Latency Entry EV Matrix."""
-    swaps = trades_df.filter(
+    inner_df = (
+        trades_df.filter((~pl.col("is_outer_pool")) & pl.col("is_valid_swap"))
+        if {"is_outer_pool", "is_valid_swap"}.issubset(trades_df.columns)
+        else trades_df
+    )
+    swaps = inner_df.filter(
         pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
         & (pl.col("price_sol_per_m") > 0)
     ).sort(["token_id", "tx_idx"])
@@ -145,9 +179,8 @@ def build_master3_entry_ev_matrix(
         curve_pcts = part["curve_pct"].to_numpy()
         ttypes = part["trade_type"].to_numpy()
 
-        # Suffix maximum price for post-entry max upside
+        # Suffix maximum price within INNER POOL ONLY for post-entry max upside
         suffix_max = np.maximum.accumulate(prices[::-1])[::-1]
-        terminal_price = float(np.median(prices[-min(3, n) :]))
 
         auto_fill, auto_idx, man_fill, man_idx = compute_delayed_fill_prices_for_token(block_ids, prices)
 
@@ -169,18 +202,20 @@ def build_master3_entry_ev_matrix(
                 if f_idx < 0 or math.isnan(f_price) or f_price <= 0:
                     continue
 
-                slip_pct = ((f_price - sig_p) / sig_p) * 100.0
+                slip_pct = float(np.clip(((f_price - sig_p) / sig_p) * 100.0, -95.0, 500.0))
                 future_peak = suffix_max[f_idx + 1] if (f_idx + 1) < n else f_price
-                max_upside_pct = max(0.0, ((future_peak - f_price) / f_price) * 100.0)
+                max_upside_pct = float(
+                    np.clip(((future_peak - f_price) / f_price) * 100.0, 0.0, MAX_INNER_RETURN_CLIP_PCT)
+                )
 
-                # Realizable exit benchmark: graduation curve completion vs dead-pool stop/terminal decay
-                if is_grad == 1:
-                    realized_exit = max(terminal_price, 0.85 * future_peak)
-                else:
-                    # Ungraduated pool: realistic trailing stop at -35% or terminal liquidation
-                    realized_exit = max(f_price * 0.65, min(terminal_price, 0.75 * future_peak))
-
-                net_ev_pct = (((realized_exit * (1.0 - round_trip_fee)) - f_price) / f_price) * 100.0
+                realized_exit = _simulate_unified_causal_exit(prices, curve_pcts, f_idx, f_price)
+                net_ev_pct = float(
+                    np.clip(
+                        (((realized_exit * (1.0 - round_trip_fee)) - f_price) / f_price) * 100.0,
+                        -99.0,
+                        MAX_INNER_RETURN_CLIP_PCT,
+                    )
+                )
                 records.append(
                     {
                         "exec_mode": mode_name,
