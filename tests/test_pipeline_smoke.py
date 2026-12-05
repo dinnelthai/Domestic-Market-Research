@@ -353,3 +353,38 @@ def test_colab_notebooks_valid_structure() -> None:
         assert "git clone" in first_code and "git" in first_code and "pull" in first_code, (
             f"First code cell in {rel_path} must include git clone / pull sync logic"
         )
+
+    # Zero-popup unattended overnight notebook must NOT use interactive drive.mount
+    nb00_path = repo_root / "notebooks/00_All_In_One_Unattended_Pipeline.ipynb"
+    assert nb00_path.exists(), "Missing 0-popup unattended Colab notebook"
+    nb00 = nbformat.read(nb00_path, as_version=4)
+    nb00_code = "\n".join(c.source for c in nb00.cells if c.cell_type == "code")
+    assert "drive.mount" not in nb00_code, "Unattended notebook must not call interactive drive.mount"
+    assert "RCLONE_CONF_B64" in nb00_code and "run_full_pipeline" in nb00_code
+
+
+def test_headless_run_all_end_to_end(tmp_path: Path) -> None:
+    from src.run_all import run_full_pipeline
+
+    raw_dir = tmp_path / "raw_inbox"
+    raw_dir.mkdir(parents=True)
+    cabal_alpha = [f"CabalAlphaWallet_{i:02d}111111111111111111111" for i in range(3)]
+    for idx in range(4):
+        _build_synthetic_token_file(
+            raw_dir / f"tok_{idx}.json",
+            token_ca=f"TokenHeadless{idx}11111111111111111111111111",
+            dev_wallet=f"DevHeadless{idx}111111111111111111111111111",
+            cabal_wallets=cabal_alpha,
+            cabal_gas=5450,
+            graduated=(idx < 2),
+        )
+
+    out_root = tmp_path / "work_root"
+    manifest = run_full_pipeline(data_root=out_root, raw_input=raw_dir, epochs=2, run_id="smoke_test")
+    assert manifest["status"] == "SUCCESS"
+    assert manifest["dataset"]["unique_tokens"] == 4
+    pb_dir = out_root / "playbook_outputs"
+    assert (pb_dir / "overnight_summary.md").exists()
+    assert (pb_dir / "run_manifest.json").exists()
+    assert (pb_dir / "stage01_etl_and_lgbm_baseline.png").exists()
+    assert (pb_dir / "solana_inner_pool_quant_dashboard.png").exists()

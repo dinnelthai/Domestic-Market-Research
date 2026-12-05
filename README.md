@@ -1,5 +1,6 @@
 # Solana 内盘量化挖掘与全目标战法底座 (`Domestic-Market-Research`)
 
+[![Colab 00 - 0-Popup Overnight Runner](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_All_In_One_Unattended_Pipeline.ipynb)
 [![Colab 01 - CPU High-RAM ETL & Baseline](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/01_CPU_HighRAM_ETL_and_Baseline.ipynb)
 [![Colab 02 - A100 GPU Master Tables](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/02_A100_GPU_Master_Tables_Pipeline.ipynb)
 [![Colab 03 - Dual-Mode Playbook Lab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/03_Inner_Pool_Playbook_Lab.ipynb)
@@ -8,7 +9,28 @@
 
 ---
 
-## 一键启动 Google Colab 三阶段流水线
+## 零弹窗隔夜挂机模式（推荐 · 彻底 0 次授权弹窗）
+
+| 模式 | 入口 | 算力档位 | 授权弹窗 | 核心能力 | 一键打开 |
+| :---: | :--- | :---: | :---: | :--- | :---: |
+| **全自动隔夜版** | `notebooks/00_All_In_One_Unattended_Pipeline.ipynb` | `A100 / T4 / CPU High-RAM` | **0 次**（Colab Secrets + `rclone`） | 单会话一气呵成跑完 Stage 01→02→03，自动拉取云盘 `raw_inbox/` 或 `raw_trades.zip`，跑完自动回传最新结果并归档 `runs/<RUN_ID>/` 与晨间简报 `overnight_summary.md` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_All_In_One_Unattended_Pipeline.ipynb) |
+
+**一次性配置（30 秒，之后永久 0 弹窗）**：
+1. 本地执行 `rclone config` 建一个 Google Drive 远程（如 `gdrive`），然后复制 Base64 配置：
+   ```bash
+   base64 -i ~/.config/rclone/rclone.conf | tr -d '\n' | pbcopy
+   ```
+2. 在 Colab 左侧栏 **🔑 Secrets** 新增 `RCLONE_CONF_B64`，粘贴值并开启 **Notebook access**。
+3. 以后直接把新数据丢进云盘 `sol_meme_data/raw_inbox/`（支持 `.zip` 或散装 `.json`），点 `Run all` 即可去睡觉。
+
+> **本地极速全自动命令（中小批量数据 0 弹窗秒跑）**：
+> ```bash
+> python -m src.run_all --raw-input /path/to/new_batch_dir --data-root ./data/sol_meme_data
+> ```
+
+---
+
+## 分阶段 Google Colab 三步流水线（交互式调试用）
 
 | 阶段 | Colab 笔记本 | 推荐算力档位 | 核心职责与落盘产物 | 一键打开 |
 | :---: | :--- | :---: | :--- | :---: |
