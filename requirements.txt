@@ -10,3 +10,5 @@ pytest>=8.0.0
 matplotlib>=3.8.0
 seaborn>=0.13.0
 nbformat>=5.9.0
+google-api-python-client>=2.100.0
+google-auth>=2.25.0

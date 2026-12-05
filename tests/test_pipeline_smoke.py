@@ -354,13 +354,15 @@ def test_colab_notebooks_valid_structure() -> None:
             f"First code cell in {rel_path} must include git clone / pull sync logic"
         )
 
-    # Zero-popup unattended overnight notebook must NOT use interactive drive.mount
+    # Zero-popup unattended overnight notebook must use pure official Google Drive API v3
     nb00_path = repo_root / "notebooks/00_All_In_One_Unattended_Pipeline.ipynb"
     assert nb00_path.exists(), "Missing 0-popup unattended Colab notebook"
     nb00 = nbformat.read(nb00_path, as_version=4)
     nb00_code = "\n".join(c.source for c in nb00.cells if c.cell_type == "code")
     assert "drive.mount" not in nb00_code, "Unattended notebook must not call interactive drive.mount"
-    assert "RCLONE_CONF_B64" in nb00_code and "run_full_pipeline" in nb00_code
+    assert "rclone" not in nb00_code.lower(), "Unattended notebook must not reference rclone"
+    assert "curl " not in nb00_code.lower(), "Unattended notebook must not run curl|bash"
+    assert "DriveSyncClient" in nb00_code and "run_full_pipeline" in nb00_code
 
 
 def test_headless_run_all_end_to_end(tmp_path: Path) -> None:

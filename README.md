@@ -9,19 +9,15 @@
 
 ---
 
-## 零弹窗隔夜挂机模式（推荐 · 彻底 0 次授权弹窗）
+## 零弹窗隔夜挂机模式（推荐 · 纯官方 Drive API v3 · 0 弹窗 + 0 风控警告）
 
 | 模式 | 入口 | 算力档位 | 授权弹窗 | 核心能力 | 一键打开 |
 | :---: | :--- | :---: | :---: | :--- | :---: |
-| **全自动隔夜版** | `notebooks/00_All_In_One_Unattended_Pipeline.ipynb` | `A100 / T4 / CPU High-RAM` | **0 次**（Colab Secrets + `rclone`） | 单会话一气呵成跑完 Stage 01→02→03，自动拉取云盘 `raw_inbox/` 或 `raw_trades.zip`，跑完自动回传最新结果并归档 `runs/<RUN_ID>/` 与晨间简报 `overnight_summary.md` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_All_In_One_Unattended_Pipeline.ipynb) |
+| **全自动隔夜版** | `notebooks/00_All_In_One_Unattended_Pipeline.ipynb` | `A100 / T4 / CPU High-RAM` | **0 次**（官方 Google Drive API v3） | 单会话一气呵成跑完 Stage 01→02→03（多进程 ETL + A100 GPU），自动拉取云盘 `raw_inbox/` 或 `raw_trades.zip`，跑完回传最新结果并归档 `runs/<RUN_ID>/` 与晨间简报 `overnight_summary.md` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_All_In_One_Unattended_Pipeline.ipynb) |
 
-**一次性配置（30 秒，之后永久 0 弹窗）**：
-1. 本地执行 `rclone config` 建一个 Google Drive 远程（如 `gdrive`），然后复制 Base64 配置：
-   ```bash
-   base64 -i ~/.config/rclone/rclone.conf | tr -d '\n' | pbcopy
-   ```
-2. 在 Colab 左侧栏 **🔑 Secrets** 新增 `RCLONE_CONF_B64`，粘贴值并开启 **Notebook access**。
-3. 以后直接把新数据丢进云盘 `sol_meme_data/raw_inbox/`（支持 `.zip` 或散装 `.json`），点 `Run all` 即可去睡觉。
+**一次性配置（纯官方 SDK，之后永久 0 弹窗、0 Colab 警告）**：
+1. 在 Colab 左侧栏 **🔑 Secrets** 新增 **`GDRIVE_OAUTH_JSON`**（推荐，满血个人 2TB 空间，JSON 含 `client_id`、`client_secret`、`refresh_token`）或 **`GDRIVE_SA_JSON`**（Shared Drive 适用），开启 **Notebook access**。
+2. 以后直接把新数据丢进云盘 `sol_meme_data/raw_inbox/`（支持 `.zip` 或多币 `query_result_*.json`），点 `Run all` 即可去睡觉。
 
 > **本地极速全自动命令（中小批量数据 0 弹窗秒跑）**：
 > ```bash
