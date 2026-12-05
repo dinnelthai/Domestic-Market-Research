@@ -187,6 +187,7 @@ def _train_and_extract_embeddings(
     np.random.seed(seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    eff_batch_size = max(batch_size, 256) if device.type == "cuda" else batch_size
     n_samples = len(x_arr)
     y_int = (y_arr > 0.5).astype(np.int64)
     n_pos = int((y_int == 1).sum())
@@ -202,17 +203,25 @@ def _train_and_extract_embeddings(
         oof_epochs = max(4, epochs // 2)
         for tr_idx, va_idx in skf.split(x_arr, y_int):
             fold_model, fold_two_cls = _fit_single_encoder(
-                x_arr[tr_idx], m_arr[tr_idx], y_arr[tr_idx], epochs=oof_epochs, batch_size=batch_size, device=device
+                x_arr[tr_idx], m_arr[tr_idx], y_arr[tr_idx], epochs=oof_epochs, batch_size=eff_batch_size, device=device
             )
             if fold_two_cls:
+                val_ds = TensorDataset(
+                    _np_to_tensor(x_arr[va_idx], torch.float32),
+                    _np_to_tensor(m_arr[va_idx], torch.bool),
+                )
+                val_loader = DataLoader(val_ds, batch_size=256, shuffle=False)
+                fold_preds: List[float] = []
                 with torch.no_grad():
-                    vx = _np_to_tensor(x_arr[va_idx], torch.float32).to(device)
-                    vm = _np_to_tensor(m_arr[va_idx], torch.bool).to(device)
-                    _, vlogits, _ = fold_model(vx, vm)
-                    oof_probs[va_idx] = np.asarray(torch.sigmoid(vlogits).cpu().tolist(), dtype=np.float32)
+                    for vx, vm in val_loader:
+                        vx = vx.to(device)
+                        vm = vm.to(device)
+                        _, vlogits, _ = fold_model(vx, vm)
+                        fold_preds.extend(torch.sigmoid(vlogits).cpu().tolist())
+                oof_probs[va_idx] = np.asarray(fold_preds, dtype=np.float32)
 
     # 2. Fit unified encoder for consistent 16D embedding coordinate space
-    full_model, _ = _fit_single_encoder(x_arr, m_arr, y_arr, epochs=epochs, batch_size=batch_size, device=device)
+    full_model, _ = _fit_single_encoder(x_arr, m_arr, y_arr, epochs=epochs, batch_size=eff_batch_size, device=device)
     embs: List[np.ndarray] = []
     infer_ds = TensorDataset(_np_to_tensor(x_arr, torch.float32), _np_to_tensor(m_arr, torch.bool))
     infer_loader = DataLoader(infer_ds, batch_size=256, shuffle=False)

@@ -164,7 +164,14 @@ def build_master3_entry_ev_matrix(
         return empty
 
     round_trip_fee = 2.0 * PUMPFUN_SWAP_FEE_RATE
-    records: List[Dict[str, Any]] = []
+    col_exec_mode: List[str] = []
+    col_curve_bucket: List[str] = []
+    col_above_vwap: List[bool] = []
+    col_token_id: List[str] = []
+    col_is_grad: List[int] = []
+    col_slip: List[float] = []
+    col_upside: List[float] = []
+    col_net_ev: List[float] = []
 
     for part in swaps.partition_by("token_id", maintain_order=True):
         n = part.height
@@ -184,10 +191,14 @@ def build_master3_entry_ev_matrix(
 
         auto_fill, auto_idx, man_fill, man_idx = compute_delayed_fill_prices_for_token(block_ids, prices)
 
-        # Evaluate buy signals (excluding MEV bots' sell ticks)
-        for i in range(n - 1):
-            if ttypes[i] != TRADE_TYPE_BUY:
-                continue
+        # Evaluate buy signals (evenly stride if a single mega-token has >250 buys to cap RAM/dominance)
+        buy_indices = np.flatnonzero(ttypes[: n - 1] == TRADE_TYPE_BUY)
+        if len(buy_indices) > 250:
+            step = max(1, len(buy_indices) // 250)
+            buy_indices = buy_indices[::step]
+
+        for i_raw in buy_indices:
+            i = int(i_raw)
             sig_p = prices[i]
             if sig_p <= 0:
                 continue
@@ -216,27 +227,34 @@ def build_master3_entry_ev_matrix(
                         MAX_INNER_RETURN_CLIP_PCT,
                     )
                 )
-                records.append(
-                    {
-                        "exec_mode": mode_name,
-                        "curve_bucket": bucket,
-                        "above_live_vwap": above_vwap,
-                        "token_id": tid,
-                        "is_graduated": is_grad,
-                        "slippage_pct": slip_pct,
-                        "max_upside_pct": max_upside_pct,
-                        "net_ev_pct": net_ev_pct,
-                    }
-                )
+                col_exec_mode.append(mode_name)
+                col_curve_bucket.append(bucket)
+                col_above_vwap.append(above_vwap)
+                col_token_id.append(tid)
+                col_is_grad.append(is_grad)
+                col_slip.append(slip_pct)
+                col_upside.append(max_upside_pct)
+                col_net_ev.append(net_ev_pct)
 
-    if not records:
+    if not col_exec_mode:
         empty = pl.DataFrame({c: [] for c in schema_cols})
         if output_path is not None:
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)
             empty.write_parquet(output_path, compression="zstd")
         return empty
 
-    raw_ev = pl.DataFrame(records)
+    raw_ev = pl.DataFrame(
+        {
+            "exec_mode": col_exec_mode,
+            "curve_bucket": col_curve_bucket,
+            "above_live_vwap": col_above_vwap,
+            "token_id": col_token_id,
+            "is_graduated": col_is_grad,
+            "slippage_pct": col_slip,
+            "max_upside_pct": col_upside,
+            "net_ev_pct": col_net_ev,
+        }
+    )
     matrix = (
         raw_ev.group_by(["exec_mode", "curve_bucket", "above_live_vwap"])
         .agg(

@@ -473,24 +473,24 @@ RAW_MULTI_SCHEMA: Dict[str, pl.DataType] = {
 }
 
 
-def _stream_multi_token_files_to_raw_chunks(
-    json_paths: Sequence[Path],
-    tmp_dir: Path,
-    chunk_rows: int = 250_000,
-) -> List[Path]:
-    """Stream huge multi-token query_result_*.json files into compact ZSTD Parquet chunks."""
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    chunk_paths: List[Path] = []
+def _parse_one_multi_token_file_to_chunks(
+    args: Tuple[int, str, str, int]
+) -> List[str]:
+    """Worker: stream-parse a single multi-token query_result JSON file into ZSTD raw chunks."""
+    file_idx, path_str, tmp_dir_str, chunk_rows = args
+    path = Path(path_str)
+    tmp_dir = Path(tmp_dir_str)
+    chunk_paths: List[str] = []
     buf: Dict[str, List[Any]] = {k: [] for k in RAW_MULTI_SCHEMA}
 
     def _flush() -> None:
         if not buf["token_id"]:
             return
-        c_path = tmp_dir / f"raw_chunk_{len(chunk_paths):04d}.parquet"
+        c_path = tmp_dir / f"raw_f{file_idx:03d}_c{len(chunk_paths):04d}.parquet"
         pl.DataFrame(buf, schema=RAW_MULTI_SCHEMA).write_parquet(
             c_path, compression="zstd", compression_level=1
         )
-        chunk_paths.append(c_path)
+        chunk_paths.append(str(c_path))
         for lst in buf.values():
             lst.clear()
 
@@ -515,36 +515,120 @@ def _stream_multi_token_files_to_raw_chunks(
         if len(buf["token_id"]) >= chunk_rows:
             _flush()
 
-    for file_idx, path in enumerate(sorted(json_paths)):
-        base_seq = 10_000_000_000 - file_idx * 100_000_000
-        line_parsed_any = False
-        with path.open("rb") as fh:
-            for line_idx, raw_line in enumerate(fh):
-                s = raw_line.strip()
-                if not s or s in (b"[", b"]", b"[,", b"],"):
-                    continue
-                if s.endswith(b","):
-                    s = s[:-1]
-                if not s.startswith(b"{"):
-                    continue
-                try:
-                    row = orjson.loads(s)
-                except orjson.JSONDecodeError:
-                    continue
-                if isinstance(row, dict):
-                    line_parsed_any = True
-                    _append_row(row, path.name, base_seq - line_idx)
+    base_seq = 10_000_000_000 - file_idx * 100_000_000
+    line_parsed_any = False
+    with path.open("rb") as fh:
+        for line_idx, raw_line in enumerate(fh):
+            s = raw_line.strip()
+            if not s or s in (b"[", b"]", b"[,", b"],"):
+                continue
+            if s.endswith(b","):
+                s = s[:-1]
+            if not s.startswith(b"{"):
+                continue
+            try:
+                row = orjson.loads(s)
+            except orjson.JSONDecodeError:
+                continue
+            if isinstance(row, dict):
+                line_parsed_any = True
+                _append_row(row, path.name, base_seq - line_idx)
 
-        if not line_parsed_any:
-            records = orjson.loads(path.read_bytes())
-            if isinstance(records, list):
-                n_rows = len(records)
-                for idx, row in enumerate(records):
-                    if isinstance(row, dict):
-                        _append_row(row, path.name, base_seq + (n_rows - 1 - idx))
+    if not line_parsed_any:
+        records = orjson.loads(path.read_bytes())
+        if isinstance(records, list):
+            n_rows = len(records)
+            for idx, row in enumerate(records):
+                if isinstance(row, dict):
+                    _append_row(row, path.name, base_seq + (n_rows - 1 - idx))
 
     _flush()
     return chunk_paths
+
+
+def _stream_multi_token_files_to_raw_chunks(
+    json_paths: Sequence[Path],
+    tmp_dir: Path,
+    chunk_rows: int = 250_000,
+    max_workers: int | None = None,
+) -> List[Path]:
+    """Stream huge multi-token query_result_*.json files into compact ZSTD Parquet chunks in parallel."""
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    sorted_paths = sorted(json_paths)
+    tasks = [
+        (file_idx, str(path), str(tmp_dir), chunk_rows)
+        for file_idx, path in enumerate(sorted_paths)
+    ]
+    workers = max_workers or min(len(tasks), max(1, (os.cpu_count() or 2)))
+    all_chunks: List[Path] = []
+    if workers <= 1 or len(tasks) == 1:
+        for t in tasks:
+            all_chunks.extend(Path(p) for p in _parse_one_multi_token_file_to_chunks(t))
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for chunk_list in pool.map(_parse_one_multi_token_file_to_chunks, tasks):
+                all_chunks.extend(Path(p) for p in chunk_list)
+    return sorted(all_chunks)
+
+
+def _reconstruct_bucket_worker(
+    args: Tuple[int, List[str], int, int, str]
+) -> str:
+    """Worker: deduplicate and reconstruct all tokens belonging to one hash bucket."""
+    bucket_id, raw_chunk_strs, n_hash_buckets, shard_id, out_dir_str = args
+    df_b = (
+        pl.scan_parquet(raw_chunk_strs)
+        .filter((pl.col("token_id").hash() % n_hash_buckets) == bucket_id)
+        .unique(
+            subset=[
+                "token_id",
+                "block_id",
+                "trade_type",
+                "ori_sender",
+                "sol_amount",
+                "token_amount",
+                "gas_lamports",
+            ],
+            keep="first",
+        )
+        .collect()
+    )
+    if df_b.height == 0:
+        return ""
+
+    out_rows: List[Dict[str, Any]] = []
+    for (tid,), grp in df_b.partition_by("token_id", as_dict=True).items():
+        recs = grp.to_dicts()
+        dev_wallet = "UNKNOWN_DEV"
+        has_genesis_mint = False
+        minted_supply_ui = 0.0
+        source_file = recs[0]["source_file"]
+        for r in recs:
+            if r["trade_type"] == TRADE_TYPE_MINT and not has_genesis_mint:
+                has_genesis_mint = True
+                if r["ori_sender"] and r["ori_sender"] != "0x0":
+                    dev_wallet = r["ori_sender"]
+                minted_supply_ui = max(minted_supply_ui, r["token_amount"])
+        out_rows.extend(
+            _reconstruct_token_events(
+                parsed=recs,
+                token_id=str(tid),
+                source_file=source_file,
+                dev_wallet=dev_wallet,
+                has_genesis_mint=has_genesis_mint,
+                minted_supply_ui=minted_supply_ui,
+            )
+        )
+
+    if not out_rows:
+        return ""
+
+    df_out = pl.DataFrame(out_rows, schema=PARQUET_SCHEMA)
+    assert "launch_time" not in df_out.columns
+    assert "launch_datetime" not in df_out.columns
+    out_path = Path(out_dir_str) / f"trades_part_{shard_id:04d}.parquet"
+    df_out.write_parquet(out_path, compression="zstd", compression_level=3)
+    return str(out_path)
 
 
 def _process_multi_token_jsons_to_shards(
@@ -552,74 +636,38 @@ def _process_multi_token_jsons_to_shards(
     out_dir: Path,
     start_shard_id: int = 0,
     n_hash_buckets: int = 16,
+    max_workers: int | None = None,
 ) -> int:
-    """Convert multi-token query_result JSON dumps to ZSTD Parquet shards with low peak RAM."""
+    """Convert multi-token query_result JSON dumps to ZSTD Parquet shards using multi-process workers."""
     import shutil
 
     tmp_dir = out_dir / "_tmp_multi_raw"
     try:
-        raw_chunks = _stream_multi_token_files_to_raw_chunks(json_paths, tmp_dir)
+        raw_chunks = _stream_multi_token_files_to_raw_chunks(
+            json_paths, tmp_dir, max_workers=max_workers
+        )
         if not raw_chunks:
             return start_shard_id
 
-        lf = (
-            pl.scan_parquet([str(p) for p in raw_chunks])
-            .unique(
-                subset=[
-                    "token_id",
-                    "block_id",
-                    "trade_type",
-                    "ori_sender",
-                    "sol_amount",
-                    "token_amount",
-                    "gas_lamports",
-                ],
-                keep="first",
-            )
-            .with_columns((pl.col("token_id").hash() % n_hash_buckets).alias("_bucket"))
-        )
-
-        shard_id = start_shard_id
-        for b in range(n_hash_buckets):
-            df_b = lf.filter(pl.col("_bucket") == b).drop("_bucket").collect()
-            if df_b.height == 0:
-                continue
-
-            out_rows: List[Dict[str, Any]] = []
-            for (tid,), grp in df_b.partition_by("token_id", as_dict=True).items():
-                recs = grp.to_dicts()
-                dev_wallet = "UNKNOWN_DEV"
-                has_genesis_mint = False
-                minted_supply_ui = 0.0
-                source_file = recs[0]["source_file"]
-                for r in recs:
-                    if r["trade_type"] == TRADE_TYPE_MINT and not has_genesis_mint:
-                        has_genesis_mint = True
-                        if r["ori_sender"] and r["ori_sender"] != "0x0":
-                            dev_wallet = r["ori_sender"]
-                        minted_supply_ui = max(minted_supply_ui, r["token_amount"])
-                out_rows.extend(
-                    _reconstruct_token_events(
-                        parsed=recs,
-                        token_id=str(tid),
-                        source_file=source_file,
-                        dev_wallet=dev_wallet,
-                        has_genesis_mint=has_genesis_mint,
-                        minted_supply_ui=minted_supply_ui,
-                    )
-                )
-
-            if out_rows:
-                df_out = pl.DataFrame(out_rows, schema=PARQUET_SCHEMA)
-                assert "launch_time" not in df_out.columns
-                assert "launch_datetime" not in df_out.columns
-                df_out.write_parquet(
-                    out_dir / f"trades_part_{shard_id:04d}.parquet",
-                    compression="zstd",
-                    compression_level=3,
-                )
-                shard_id += 1
-        return shard_id
+        raw_chunk_strs = [str(p) for p in raw_chunks]
+        bucket_tasks = [
+            (b, raw_chunk_strs, n_hash_buckets, start_shard_id + b, str(out_dir))
+            for b in range(n_hash_buckets)
+        ]
+        # Cap workers to avoid multiplying Polars memory across too many processes
+        cpu_cnt = os.cpu_count() or 2
+        workers = max_workers or min(n_hash_buckets, max(1, min(8, cpu_cnt)))
+        written = 0
+        if workers <= 1 or len(bucket_tasks) == 1:
+            for bt in bucket_tasks:
+                if _reconstruct_bucket_worker(bt):
+                    written += 1
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for res in pool.map(_reconstruct_bucket_worker, bucket_tasks):
+                    if res:
+                        written += 1
+        return start_shard_id + written
     finally:
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)

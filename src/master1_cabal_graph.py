@@ -312,27 +312,80 @@ def compute_out_of_sample_rugger_wallets_by_token(
     )
 
     by_cabal: Dict[str, List[Tuple[str, int, float, float]]] = {}
+    token_to_cabals: Dict[str, Set[str]] = {}
     for r in cabal_tok_stats.iter_rows(named=True):
         tid = str(r["token_id"])
+        cid = str(r["cabal_id"])
         t_end = int(token_times.get(tid, {"t_end": 0})["t_end"])
-        by_cabal.setdefault(str(r["cabal_id"]), []).append(
+        by_cabal.setdefault(cid, []).append(
             (tid, t_end, float(r["is_grad"]), float(r["offload"]))
         )
+        token_to_cabals.setdefault(tid, set()).add(cid)
 
-    oos_ruggers: Dict[str, Set[str]] = {tid: set() for tid in token_times}
-    for tid, tinfo in token_times.items():
-        t_start = int(tinfo["t_start"])
-        for cid, hist in by_cabal.items():
-            # Strictly prior completed tokens
-            prior = [(g, off) for (other_tid, other_end, g, off) in hist if other_tid != tid and other_end <= t_start]
-            if not prior:
-                # Leave-One-Token-Out fallback when sample timestamps overlap
-                prior = [(g, off) for (other_tid, _, g, off) in hist if other_tid != tid]
-            if not prior:
+    # Also associate tokens whose dev_wallet belongs to a cabal
+    wallet_to_cabal = {
+        str(r["wallet"]): str(r["cabal_id"])
+        for r in master1_df.select(["wallet", "cabal_id"]).iter_rows(named=True)
+    }
+    if "dev_wallet" in inner_df.columns:
+        for r in inner_df.select(["token_id", "dev_wallet"]).unique().iter_rows(named=True):
+            cid = wallet_to_cabal.get(str(r["dev_wallet"]))
+            if cid is not None:
+                token_to_cabals.setdefault(str(r["token_id"]), set()).add(cid)
+
+    # Precompute per-cabal time-sorted prefix sums for O(log H) strictly-prior lookup
+    import bisect
+
+    cabal_prefix: Dict[str, Tuple[List[int], List[float], List[float], float, float, int, Dict[str, Tuple[float, float]]]] = {}
+    for cid, hist in by_cabal.items():
+        hist.sort(key=lambda x: x[1])
+        ends = [x[1] for x in hist]
+        pg: List[float] = [0.0]
+        po: List[float] = [0.0]
+        by_tid: Dict[str, Tuple[float, float]] = {}
+        for h_tid, _, g, off in hist:
+            pg.append(pg[-1] + g)
+            po.append(po[-1] + off)
+            by_tid[h_tid] = (g, off)
+        cabal_prefix[cid] = (ends, pg, po, pg[-1], po[-1], len(hist), by_tid)
+
+    oos_ruggers: Dict[str, Set[str]] = {}
+    for tid, cids in token_to_cabals.items():
+        t_start = int(token_times.get(tid, {"t_start": 0})["t_start"])
+        rug_set: Set[str] = set()
+        for cid in cids:
+            info = cabal_prefix.get(cid)
+            if info is None:
                 continue
-            avg_g = sum(x[0] for x in prior) / len(prior)
-            avg_off = sum(x[1] for x in prior) / len(prior)
-            if avg_g < 0.15 and avg_off > 0.85:
-                oos_ruggers[tid].update(cabal_members.get(cid, set()))
+            ends, pg, po, tot_g, tot_o, tot_n, by_tid = info
+            idx = bisect.bisect_right(ends, t_start)
+            cnt = idx
+            sum_g = pg[idx]
+            sum_o = po[idx]
+            if tid in by_tid:
+                # Ensure target token itself is never included if its t_end <= t_start
+                t_end_self = int(token_times.get(tid, {"t_end": 0})["t_end"])
+                if t_end_self <= t_start and cnt > 0:
+                    sg, so = by_tid[tid]
+                    cnt -= 1
+                    sum_g -= sg
+                    sum_o -= so
+            if cnt == 0:
+                # Leave-One-Token-Out fallback when sample timestamps overlap
+                if tid in by_tid:
+                    sg, so = by_tid[tid]
+                    cnt = tot_n - 1
+                    sum_g = tot_g - sg
+                    sum_o = tot_o - so
+                else:
+                    cnt = tot_n
+                    sum_g = tot_g
+                    sum_o = tot_o
+            if cnt <= 0:
+                continue
+            if (sum_g / cnt) < 0.15 and (sum_o / cnt) > 0.85:
+                rug_set.update(cabal_members.get(cid, set()))
+        if rug_set:
+            oos_ruggers[tid] = rug_set
 
     return oos_ruggers
