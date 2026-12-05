@@ -1,0 +1,557 @@
+"""Stage 1 ETL: Multi-process JSON -> ZSTD Parquet converter & anti-leakage early window features."""
+
+from __future__ import annotations
+
+from concurrent.futures import ProcessPoolExecutor
+import hashlib
+import math
+import os
+from pathlib import Path
+import re
+from typing import Any, Dict, Iterable, List, Sequence, Tuple
+import zipfile
+
+import orjson
+import polars as pl
+
+from src.config import (
+    DEFAULT_GAS_LAMPORTS,
+    GRADUATION_SOL_BENCHMARK,
+    KNOWN_MIGRATION_AUTHORITIES,
+    KNOWN_NON_MIGRATION_RECEIVERS,
+    LAMPORTS_PER_SOL,
+    MIGRATION_MIN_TOKENS_UI,
+    PUMPFUN_SWAP_FEE_RATE,
+    PUMPFUN_VIRTUAL_SOL_INIT,
+    PUMPFUN_VIRTUAL_TOKENS_INIT_M,
+    TRADE_TYPE_BUY,
+    TRADE_TYPE_GRAD_OR_TRANSFER,
+    TRADE_TYPE_MINT,
+    TRADE_TYPE_SELL,
+    TOKEN_DECIMALS_FACTOR,
+    assert_no_leakage_columns,
+    is_vanity_mev_wallet,
+)
+
+
+def _parse_int_clean(val: Any, default: int = 0) -> int:
+    """Strip thousand-separator commas and parse integer safely."""
+    if val is None:
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    s = str(val).strip().replace(",", "")
+    if not s or s.lower() == "none" or s.lower() == "null":
+        return default
+    try:
+        return int(float(s))
+    except ValueError:
+        return default
+
+
+def _sanitize_token_fallback(file_path: Path) -> str:
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", file_path.stem)
+    return f"FILE_{stem}"
+
+
+def extract_archive_to_nvme(archive_path: str | Path, target_dir: str | Path) -> List[Path]:
+    """Extract raw_trades.zip / .tar.gz from Google Drive to fast local NVMe directory."""
+    archive_path = Path(archive_path)
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if not archive_path.exists():
+        raise FileNotFoundError(f"Archive not found: {archive_path}")
+
+    if archive_path.suffix == ".zip":
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            zf.extractall(target_dir)
+    else:
+        import tarfile
+
+        with tarfile.open(archive_path, "r:*") as tf:
+            tf.extractall(target_dir)
+
+    return sorted(
+        p for p in target_dir.rglob("*.json") if not p.name.startswith("._") and "__MACOSX" not in p.parts
+    )
+
+
+def deduplicate_json_files(json_paths: Sequence[Path]) -> List[Path]:
+    """Deduplicate identical JSON exports by content MD5 digest while preserving deterministic order."""
+    seen_hashes: set[str] = set()
+    unique_paths: List[Path] = []
+    for p in sorted(json_paths):
+        if not p.is_file() or p.name.startswith("._"):
+            continue
+        digest = hashlib.md5(p.read_bytes()).hexdigest()
+        if digest not in seen_hashes:
+            seen_hashes.add(digest)
+            unique_paths.append(p)
+    return unique_paths
+
+
+def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
+    """Parse, clean, sort, and reconstruct bonding-curve state for a single raw JSON file.
+
+    Strictly enforces Section 2 anti-leakage rules:
+      - `launch_time` is renamed to `grad_time_label` (audit only, never used as feature/filter).
+      - Sequence is restored via `(is_mint_first ASC, block_id ASC, seq_order ASC)`.
+      - `start_time` is strictly `min(block_time)`.
+      - `is_graduated` is determined strictly from on-chain `trade_type == 3` liquidity migration.
+    """
+    path = Path(file_path)
+    raw_bytes = path.read_bytes()
+    records = orjson.loads(raw_bytes)
+    if not isinstance(records, list) or len(records) == 0:
+        return []
+
+    n_rows = len(records)
+    parsed: List[Dict[str, Any]] = []
+
+    dev_wallet = "UNKNOWN_DEV"
+    token_id = ""
+    minted_supply_ui = 0.0
+    has_genesis_mint = False
+
+    for file_idx, row in enumerate(records):
+        trade_type = _parse_int_clean(row.get("trade_type"), default=0)
+        block_id = _parse_int_clean(row.get("block_id"), default=0)
+        block_time = _parse_int_clean(row.get("block_time"), default=0)
+        # Rename launch_time -> grad_time_label immediately; drop launch_time forever
+        grad_time_label = _parse_int_clean(row.get("launch_time"), default=0)
+
+        amount_coin_lamports = _parse_int_clean(row.get("amount_coin"), default=0)
+        amount_token_raw = _parse_int_clean(row.get("amount_token"), default=0)
+        gas_lamports = _parse_int_clean(row.get("gas"), default=0)
+
+        sol_amount = float(amount_coin_lamports) / LAMPORTS_PER_SOL
+        token_amount = float(amount_token_raw) / TOKEN_DECIMALS_FACTOR
+
+        caller = str(row.get("caller") or "").strip()
+        receiver = str(row.get("receiver") or "").strip()
+        ori_sender = str(row.get("ori_sender") or "").strip()
+
+        # Reverse row index inside file (since raw exports are reverse-chronological)
+        seq_order = n_rows - 1 - file_idx
+
+        if trade_type == TRADE_TYPE_MINT and not has_genesis_mint:
+            has_genesis_mint = True
+            if ori_sender and ori_sender != "0x0":
+                dev_wallet = ori_sender
+            if receiver and receiver != "0x0":
+                token_id = receiver
+            minted_supply_ui = max(minted_supply_ui, token_amount)
+
+        parsed.append(
+            {
+                "trade_type": trade_type,
+                "block_id": block_id,
+                "block_time": block_time,
+                "seq_order": seq_order,
+                "sol_amount": sol_amount,
+                "token_amount": token_amount,
+                "gas_lamports": gas_lamports,
+                "caller": caller,
+                "receiver": receiver,
+                "ori_sender": ori_sender,
+                "grad_time_label": grad_time_label,
+            }
+        )
+
+    if not token_id:
+        token_id = _sanitize_token_fallback(path)
+
+    # Sort strictly: trade_type == 8 at index 0, then (block_id ASC, seq_order ASC)
+    parsed.sort(
+        key=lambda r: (
+            0 if r["trade_type"] == TRADE_TYPE_MINT else 1,
+            r["block_id"],
+            r["seq_order"],
+        )
+    )
+
+    valid_times = [r["block_time"] for r in parsed if r["block_time"] > 0]
+    start_time = min(valid_times) if valid_times else 0
+    valid_slots = [r["block_id"] for r in parsed if r["block_id"] > 0]
+    start_slot = min(valid_slots) if valid_slots else 0
+
+    # First pass to detect true graduation migration event (trade_type == 3)
+    # Distinguishes pool liquidity migration from ordinary mid-curve wallet-to-wallet SPL transfers
+    first_swap_price = 0.0
+    raw_net_sol_check = 0.0
+    max_raw_net_sol = 0.0
+    for r in parsed:
+        tt = r["trade_type"]
+        if tt in (TRADE_TYPE_BUY, TRADE_TYPE_SELL) and r["token_amount"] > 0:
+            p = r["sol_amount"] / (r["token_amount"] / 1_000_000.0)
+            if first_swap_price <= 0.0 and p > 0.0:
+                first_swap_price = p
+        if tt == TRADE_TYPE_BUY:
+            raw_net_sol_check += r["sol_amount"] * (1.0 - PUMPFUN_SWAP_FEE_RATE)
+        elif tt == TRADE_TYPE_SELL:
+            raw_net_sol_check -= r["sol_amount"] / (1.0 - PUMPFUN_SWAP_FEE_RATE)
+        max_raw_net_sol = max(max_raw_net_sol, raw_net_sol_check)
+
+    # If file is mid-stream truncated (missing genesis mint), infer opening reserve from first swap price
+    opening_sol_offset = 0.0
+    if not has_genesis_mint and 0.02 < first_swap_price < 2.0:
+        implied_v_sol = math.sqrt(
+            PUMPFUN_VIRTUAL_SOL_INIT * PUMPFUN_VIRTUAL_TOKENS_INIT_M * first_swap_price
+        )
+        opening_sol_offset = max(0.0, min(GRADUATION_SOL_BENCHMARK * 0.92, implied_v_sol - PUMPFUN_VIRTUAL_SOL_INIT))
+
+    peak_est_sol = opening_sol_offset + max_raw_net_sol
+    supply_mig_floor = max(MIGRATION_MIN_TOKENS_UI, 0.08 * minted_supply_ui) if minted_supply_ui > 0 else MIGRATION_MIN_TOKENS_UI
+
+    is_graduated = 0
+    grad_slot = -1
+    for r in parsed:
+        if r["trade_type"] != TRADE_TYPE_GRAD_OR_TRANSFER:
+            continue
+        is_known_auth = r["ori_sender"] in KNOWN_MIGRATION_AUTHORITIES
+        is_pool_pda_migration = (
+            r["caller"] != r["ori_sender"]
+            and r["receiver"] not in KNOWN_NON_MIGRATION_RECEIVERS
+            and (
+                r["token_amount"] >= supply_mig_floor
+                or (minted_supply_ui > 0 and r["token_amount"] >= 0.08 * minted_supply_ui)
+            )
+        )
+        is_synthetic_grad_marker = (
+            r["sol_amount"] == 0.0
+            and r["caller"] in ("0x0", "BONDING_CURVE_PDA", "MIGRATION_PDA")
+            and r["receiver"] not in KNOWN_NON_MIGRATION_RECEIVERS
+        )
+        if is_known_auth or is_pool_pda_migration or is_synthetic_grad_marker:
+            is_graduated = 1
+            grad_slot = r["block_id"] if grad_slot < 0 else min(grad_slot, r["block_id"])
+        elif (
+            minted_supply_ui > 0
+            and minted_supply_ui < 50_000_000.0
+            and peak_est_sol >= 0.88 * GRADUATION_SOL_BENCHMARK
+            and r["receiver"] not in KNOWN_NON_MIGRATION_RECEIVERS
+        ):
+            # Custom low-supply curve reaching graduation SOL benchmark with migration transfer
+            is_graduated = 1
+            grad_slot = r["block_id"] if grad_slot < 0 else max(grad_slot, r["block_id"])
+
+    # Second pass: reconstruct tick-by-tick bonding curve state & VWAP
+    cum_net_sol = opening_sol_offset
+    cum_buy_sol = 0.0
+    cum_buy_tokens_m = 0.0
+    last_price = first_swap_price if first_swap_price > 0 else 0.028
+    prev_slot = start_slot
+
+    enriched: List[Dict[str, Any]] = []
+    for tx_idx, r in enumerate(parsed):
+        tt = r["trade_type"]
+        sol = r["sol_amount"]
+        tok = r["token_amount"]
+        tok_m = tok / 1_000_000.0
+
+        is_swap = tt in (TRADE_TYPE_BUY, TRADE_TYPE_SELL) and tok_m > 0 and sol >= 0.0005
+        if is_swap:
+            price_sol_per_m = sol / tok_m
+            last_price = price_sol_per_m
+        else:
+            price_sol_per_m = last_price
+
+        if tt == TRADE_TYPE_BUY:
+            cum_net_sol = max(0.0, cum_net_sol + sol * (1.0 - PUMPFUN_SWAP_FEE_RATE))
+            cum_buy_sol += sol
+            cum_buy_tokens_m += tok_m
+        elif tt == TRADE_TYPE_SELL:
+            cum_net_sol = max(0.0, cum_net_sol - sol / (1.0 - PUMPFUN_SWAP_FEE_RATE))
+
+        curve_pct = min(100.0, max(0.0, (cum_net_sol / GRADUATION_SOL_BENCHMARK) * 100.0))
+        live_vwap = (cum_buy_sol / cum_buy_tokens_m) if cum_buy_tokens_m > 1e-9 else price_sol_per_m
+
+        slot_delta = max(0, r["block_id"] - prev_slot) if tx_idx > 0 else 0
+        prev_slot = r["block_id"]
+
+        trader_wallet = r["ori_sender"] if r["ori_sender"] and r["ori_sender"] != "0x0" else r["caller"]
+        mev_flag = is_vanity_mev_wallet(trader_wallet) or is_vanity_mev_wallet(r["caller"])
+        default_gas_flag = r["gas_lamports"] in DEFAULT_GAS_LAMPORTS
+
+        is_mig_event = (
+            1
+            if (
+                is_graduated == 1
+                and tt == TRADE_TYPE_GRAD_OR_TRANSFER
+                and (
+                    r["ori_sender"] in KNOWN_MIGRATION_AUTHORITIES
+                    or (r["caller"] != r["ori_sender"] and r["token_amount"] >= supply_mig_floor)
+                    or r["caller"] in ("0x0", "BONDING_CURVE_PDA", "MIGRATION_PDA")
+                )
+            )
+            else 0
+        )
+
+        enriched.append(
+            {
+                "token_id": token_id,
+                "source_file": path.name,
+                "has_genesis_mint": has_genesis_mint,
+                "dev_wallet": dev_wallet,
+                "tx_idx": tx_idx,
+                "seq_order": r["seq_order"],
+                "block_id": r["block_id"],
+                "slot_since_start": max(0, r["block_id"] - start_slot),
+                "slot_delta": slot_delta,
+                "block_time": r["block_time"],
+                "start_time": start_time,
+                "elapsed_sec": max(0, r["block_time"] - start_time),
+                "trade_type": tt,
+                "is_migration_tx": is_mig_event,
+                "trader_wallet": trader_wallet,
+                "caller": r["caller"],
+                "receiver": r["receiver"],
+                "ori_sender": r["ori_sender"],
+                "sol_amount": sol,
+                "token_amount": tok,
+                "price_sol_per_m": price_sol_per_m,
+                "cum_net_sol": cum_net_sol,
+                "curve_pct": curve_pct,
+                "live_vwap_sol_per_m": live_vwap,
+                "gas_lamports": r["gas_lamports"],
+                "is_mev_bot": mev_flag,
+                "is_default_gas": default_gas_flag,
+                "is_graduated": is_graduated,
+                "grad_time_label": r["grad_time_label"],
+            }
+        )
+
+    return enriched
+
+
+PARQUET_SCHEMA: Dict[str, pl.DataType] = {
+    "token_id": pl.Utf8,
+    "source_file": pl.Utf8,
+    "has_genesis_mint": pl.Boolean,
+    "dev_wallet": pl.Utf8,
+    "tx_idx": pl.Int64,
+    "seq_order": pl.Int64,
+    "block_id": pl.Int64,
+    "slot_since_start": pl.Int64,
+    "slot_delta": pl.Int64,
+    "block_time": pl.Int64,
+    "start_time": pl.Int64,
+    "elapsed_sec": pl.Int64,
+    "trade_type": pl.Int32,
+    "is_migration_tx": pl.Int8,
+    "trader_wallet": pl.Utf8,
+    "caller": pl.Utf8,
+    "receiver": pl.Utf8,
+    "ori_sender": pl.Utf8,
+    "sol_amount": pl.Float64,
+    "token_amount": pl.Float64,
+    "price_sol_per_m": pl.Float64,
+    "cum_net_sol": pl.Float64,
+    "curve_pct": pl.Float64,
+    "live_vwap_sol_per_m": pl.Float64,
+    "gas_lamports": pl.Int64,
+    "is_mev_bot": pl.Boolean,
+    "is_default_gas": pl.Boolean,
+    "is_graduated": pl.Int8,
+    "grad_time_label": pl.Int64,
+}
+
+
+def _process_batch_to_shard(args: Tuple[int, List[str], str]) -> Tuple[str, int, int]:
+    shard_id, file_strs, out_dir_str = args
+    rows: List[Dict[str, Any]] = []
+    token_count = 0
+    seen_token_ids: set[str] = set()
+
+    for f_str in file_strs:
+        token_rows = parse_single_token_json(f_str)
+        if not token_rows:
+            continue
+        tid = token_rows[0]["token_id"]
+        if tid in seen_token_ids:
+            continue
+        seen_token_ids.add(tid)
+        token_count += 1
+        rows.extend(token_rows)
+
+    if not rows:
+        return ("", 0, 0)
+
+    df = pl.DataFrame(rows, schema=PARQUET_SCHEMA)
+    # Guarantee launch_time was completely stripped
+    assert "launch_time" not in df.columns, "CRITICAL: launch_time leaked into Parquet shard!"
+
+    out_path = Path(out_dir_str) / f"trades_part_{shard_id:04d}.parquet"
+    df.write_parquet(out_path, compression="zstd", compression_level=3)
+    return (str(out_path), token_count, df.height)
+
+
+def convert_json_dir_to_parquet(
+    raw_json_dir: str | Path,
+    parquet_out_dir: str | Path,
+    files_per_shard: int = 100,
+    max_workers: int | None = None,
+) -> pl.DataFrame:
+    """Convert raw JSON directory into ZSTD-compressed Parquet shards in parallel."""
+    raw_dir = Path(raw_json_dir)
+    out_dir = Path(parquet_out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Clear stale shards to avoid duplicate reads across runs
+    for old_shard in out_dir.glob("trades_part_*.parquet"):
+        old_shard.unlink()
+
+    all_jsons = sorted(
+        p for p in raw_dir.rglob("*.json") if p.is_file() and not p.name.startswith("._")
+    )
+    unique_jsons = deduplicate_json_files(all_jsons)
+    if not unique_jsons:
+        return pl.DataFrame(schema=PARQUET_SCHEMA)
+
+    batches: List[Tuple[int, List[str], str]] = []
+    for idx in range(0, len(unique_jsons), max(1, files_per_shard)):
+        chunk = [str(p) for p in unique_jsons[idx : idx + files_per_shard]]
+        batches.append((len(batches), chunk, str(out_dir)))
+
+    workers = max_workers or min(len(batches), max(1, (os.cpu_count() or 2)))
+    if workers <= 1 or len(batches) == 1:
+        for b in batches:
+            _process_batch_to_shard(b)
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_process_batch_to_shard, batches))
+
+    df_all = pl.read_parquet(str(out_dir / "trades_part_*.parquet"))
+    # Deduplicate any identical token_ids across separate worker shards
+    dedup_tokens = (
+        df_all.select(["token_id", "source_file"])
+        .unique(subset=["token_id"], keep="first", maintain_order=True)
+    )
+    df_clean = df_all.join(dedup_tokens, on=["token_id", "source_file"], how="inner")
+    if df_clean.height != df_all.height:
+        for old_shard in out_dir.glob("trades_part_*.parquet"):
+            old_shard.unlink()
+        df_clean.write_parquet(out_dir / "trades_part_0000.parquet", compression="zstd", compression_level=3)
+    return df_clean
+
+
+EARLY_WINDOW_FEATURE_COLUMNS: Tuple[str, ...] = (
+    "early_swap_count",
+    "early_buy_count",
+    "early_sell_count",
+    "early_buy_sol",
+    "early_sell_sol",
+    "early_net_sol",
+    "early_buy_sell_ratio",
+    "early_unique_buyers",
+    "early_mev_vol_share",
+    "early_non_default_gas_share",
+    "early_median_gas_lamports",
+    "early_vwap_ratio_end",
+    "early_slot_span",
+    "early_elapsed_sec",
+    "early_dev_sold_ratio",
+)
+
+
+def extract_early_window_features(
+    trades_df: pl.DataFrame,
+    max_early_swaps: int = 60,
+    max_early_curve_pct: float = 45.0,
+) -> Tuple[pl.DataFrame, List[str]]:
+    """Extract strictly causal early-window token features (zero future leakage) for baseline ML."""
+    assert_no_leakage_columns(list(EARLY_WINDOW_FEATURE_COLUMNS))
+
+    swaps = trades_df.filter(pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])).sort(
+        ["token_id", "tx_idx"]
+    )
+    if swaps.height == 0:
+        empty_cols = ["token_id", *EARLY_WINDOW_FEATURE_COLUMNS, "is_graduated"]
+        return pl.DataFrame({c: [] for c in empty_cols}), list(EARLY_WINDOW_FEATURE_COLUMNS)
+
+    swaps = swaps.with_columns(
+        pl.int_range(0, pl.len()).over("token_id").alias("_swap_rank")
+    )
+    early = swaps.filter(
+        (pl.col("_swap_rank") < max_early_swaps) & (pl.col("curve_pct") <= max_early_curve_pct)
+    )
+    # Fallback: if a mid-stream truncated file starts above max_early_curve_pct, take its first 20 swaps
+    fallback = swaps.filter(pl.col("_swap_rank") < min(20, max_early_swaps))
+    missing_tids = swaps.select("token_id").unique().join(
+        early.select("token_id").unique(), on="token_id", how="anti"
+    )
+    if missing_tids.height > 0:
+        early = pl.concat([early, fallback.join(missing_tids, on="token_id", how="inner")]).sort(
+            ["token_id", "tx_idx"]
+        )
+
+    agg = early.group_by("token_id", maintain_order=True).agg(
+        [
+            pl.len().cast(pl.Float64).alias("early_swap_count"),
+            (pl.col("trade_type") == TRADE_TYPE_BUY).sum().cast(pl.Float64).alias("early_buy_count"),
+            (pl.col("trade_type") == TRADE_TYPE_SELL).sum().cast(pl.Float64).alias("early_sell_count"),
+            pl.when(pl.col("trade_type") == TRADE_TYPE_BUY)
+            .then(pl.col("sol_amount"))
+            .otherwise(0.0)
+            .sum()
+            .alias("early_buy_sol"),
+            pl.when(pl.col("trade_type") == TRADE_TYPE_SELL)
+            .then(pl.col("sol_amount"))
+            .otherwise(0.0)
+            .sum()
+            .alias("early_sell_sol"),
+            pl.when(pl.col("trade_type") == TRADE_TYPE_BUY)
+            .then(pl.col("trader_wallet"))
+            .otherwise(None)
+            .drop_nulls()
+            .n_unique()
+            .cast(pl.Float64)
+            .alias("early_unique_buyers"),
+            (
+                pl.when(pl.col("is_mev_bot")).then(pl.col("sol_amount")).otherwise(0.0).sum()
+                / (pl.col("sol_amount").sum() + 1e-9)
+            ).alias("early_mev_vol_share"),
+            (~pl.col("is_default_gas")).mean().cast(pl.Float64).alias("early_non_default_gas_share"),
+            pl.col("gas_lamports").median().cast(pl.Float64).alias("early_median_gas_lamports"),
+            (pl.col("price_sol_per_m").last() / (pl.col("live_vwap_sol_per_m").last() + 1e-9)).alias(
+                "early_vwap_ratio_end"
+            ),
+            (pl.col("block_id").max() - pl.col("block_id").min()).cast(pl.Float64).alias("early_slot_span"),
+            (pl.col("block_time").max() - pl.col("block_time").min())
+            .cast(pl.Float64)
+            .alias("early_elapsed_sec"),
+            (
+                pl.when(
+                    (pl.col("trade_type") == TRADE_TYPE_SELL) & (pl.col("trader_wallet") == pl.col("dev_wallet"))
+                )
+                .then(pl.col("token_amount"))
+                .otherwise(0.0)
+                .sum()
+                / (
+                    pl.when(
+                        (pl.col("trade_type") == TRADE_TYPE_BUY)
+                        & (pl.col("trader_wallet") == pl.col("dev_wallet"))
+                    )
+                    .then(pl.col("token_amount"))
+                    .otherwise(0.0)
+                    .sum()
+                    + 1.0
+                )
+            )
+            .clip(0.0, 2.0)
+            .alias("early_dev_sold_ratio"),
+            pl.col("is_graduated").first().cast(pl.Int8).alias("is_graduated"),
+        ]
+    ).with_columns(
+        [
+            (pl.col("early_buy_sol") - pl.col("early_sell_sol")).alias("early_net_sol"),
+            (pl.col("early_buy_sol") / (pl.col("early_sell_sol") + 0.1)).alias("early_buy_sell_ratio"),
+        ]
+    )
+
+    feature_cols = list(EARLY_WINDOW_FEATURE_COLUMNS)
+    assert_no_leakage_columns(feature_cols)
+    return agg.select(["token_id", *feature_cols, "is_graduated"]), feature_cols

@@ -1,0 +1,51 @@
+# Solana 内盘量化挖掘与全目标战法底座 (`Domestic-Market-Research`)
+
+[![Colab 01 - CPU High-RAM ETL & Baseline](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/01_CPU_HighRAM_ETL_and_Baseline.ipynb)
+[![Colab 02 - A100 GPU Master Tables](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/02_A100_GPU_Master_Tables_Pipeline.ipynb)
+[![Colab 03 - Dual-Mode Playbook Lab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/03_Inner_Pool_Playbook_Lab.ipynb)
+
+基于海量 Solana 内盘（Bonding Curve 联合曲线阶段）逐笔交易明细 JSON 数据，结合 **Google AI Ultra（Colab High-RAM CPU + A100 GPU + Google Drive）** 构建的「**一次清洗计算、四端共同调用**」链上微观结构量化研发工程。
+
+---
+
+## 一键启动 Google Colab 三阶段流水线
+
+| 阶段 | Colab 笔记本 | 推荐算力档位 | 核心职责与落盘产物 | 一键打开 |
+| :---: | :--- | :---: | :--- | :---: |
+| **Stage 01** | `notebooks/01_CPU_HighRAM_ETL_and_Baseline.ipynb` | `CPU + High-RAM` | 挂载云盘 → 拉取 `raw_trades.zip` 至本地 `/content/raw_json` 高速 NVMe 解压 → 多进程去重转 ZSTD Parquet 分片 → 零泄露早期特征提取与 LightGBM 基线验证 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/01_CPU_HighRAM_ETL_and_Baseline.ipynb) |
+| **Stage 02** | `notebooks/02_A100_GPU_Master_Tables_Pipeline.ipynb` | `A100 GPU + High-RAM` | 直接读取 Parquet 分片 → GPU/CPU 自适应 Louvain 同区块非标 Gas 庄家团伙挖掘 + PyTorch `ScriptFingerprintTransformer` 序列指纹 + 双延迟 EV 矩阵 + 底仓止盈与 Cook 配方反演 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/02_A100_GPU_Master_Tables_Pipeline.ipynb) |
+| **Stage 03** | `notebooks/03_Inner_Pool_Playbook_Lab.ipynb` | `A100 / CPU High-RAM` | 剔除 `0%–15%` 盲狙逆向选择区 → 三段式战法（`20%–45%` 换手承接 / `60%–78%` 临门冲刺 / `92%–96%` 毕业分流）双延迟网格回测 → 导出 `auto_bot_rules.json` 与 `manual_trader_checklist.md` 及全套可视化图表 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/03_Inner_Pool_Playbook_Lab.ipynb) |
+
+---
+
+## 一鱼四吃架构与云端目录约定
+
+### Google Drive 存储规范 (`/content/drive/MyDrive/sol_meme_data/`)
+- `raw_trades.zip`：原始逐笔交易 JSON 压缩包输入
+- `parquet_clean/`：去重、序列重排、防泄露清洗后的 ZSTD Parquet 分片
+- `master_tables/`：四大核心资产母表：
+  1. `master_1_wallet_cabal_tags.parquet`：无转账关联的同步非标 Gas 老鼠仓聚类（`SERIAL_RUGGER` / `STRONG_MM_CABAL` / `MIXED_SYBIL_CLUSTER`）
+  2. `master_2_token_script_purity.parquet`：16 维 Transformer 操盘脚本向量 `script_emb_00..15` + `0–100` 真换手纯度分 `true_turnover_purity_score`
+  3. `master_3_entry_ev_matrix.parquet`：`Auto-Bot (1–2 Slots / +3 笔成交)` 与 `Manual (5–8 Slots)` 双延迟真实滑点校准 EV 矩阵
+  4. `master_4_exit_calibration.parquet` & `master_4_cook_ignition_recipes.parquet`：`<=25%` 底仓 `20%/35%/50%/70%` 出货逃顶校准与前 5 Slot 点火撬动乘数反演
+- `playbook_outputs/`：
+  - `auto_bot_rules.json`：机器毫秒级自动执行参数包与 1.5 段外盘观察白名单
+  - `manual_trader_checklist.md`：交易员 3 秒肉眼可判定的《内盘 5 条手搓看盘铁律》
+
+---
+
+## 数据字典与防未来函数泄露最高红线
+
+1. **严禁 `launch_time` 入模或参与特征过滤**：原始 JSON 中的 `launch_time` 实为**外盘毕业发射时间戳**（死盘缺失或为 0）。`src/etl_parquet.py` 在解析入口即强制剥离 `launch_time`，仅保留审计列 `grad_time_label`，且 `src/config.py::assert_no_leakage_columns` 对所有特征矩阵执行硬拦截。
+2. **真实成交时序还原**：原始文件近似逆序排列，ETL 强制将 `trade_type == 8`（创世铸币 10 亿枚）锚定在 `tx_idx = 0`，其余流水严格按 `(block_id ASC, 文件逆序行号 seq_order ASC)` 还原链上真实成交序列，并以 `min(block_time)` 作为唯一创世时间 `start_time`。
+3. **毕业金标准去噪识别**：精准区分 `trade_type == 3` 中的「曲线打满迁移 ~2 亿枚流动性至外盘 AMM 池」与「盘中普通 SPL 钱包转账/销毁噪音」，零未来信息泄露判定 `is_graduated`。
+4. **靓号夹子与默认 Gas 剥离**：构建庄家共现图时自动剔除 `sssss`、`nnn`、`cash`、`BLACK`、`Brrrr`、`6666`、`8888`、`9999`、`haqq` 等夹子前缀及 `5000 / 9000 / 15000 / 20000 / 105000 / 1005000` 常规默认 Gas，专抓 `5450`、`5045` 等非标同源脚本指纹。
+
+---
+
+## 本地开发与自动化测试
+
+```bash
+pip install -r requirements.txt
+pytest tests/test_pipeline_smoke.py -v
+```

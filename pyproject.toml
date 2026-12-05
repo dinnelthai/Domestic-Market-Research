@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "domestic-market-research"
+version = "1.0.0"
+description = "Solana Inner-Pool (Bonding Curve) Quantitative Mining & Dual-Mode Playbook Lab"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
