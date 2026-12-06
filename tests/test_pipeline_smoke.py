@@ -20,6 +20,11 @@ from src.master1_cabal_graph import build_master1_cabal_tags
 from src.master2_script_purity import SEQ_RAW_INPUT_COLS, build_master2_script_purity
 from src.master3_entry_ev import build_master3_entry_ev_matrix, train_lightgbm_early_baseline
 from src.master4_exit_and_cook import build_master4_all
+from src.master5_burner_syndicates import (
+    MASTER5_SCHEMA,
+    build_master5_burner_syndicates,
+    compute_oos_burner_empire_bridges_by_token,
+)
 from src.playbook_backtester import run_playbook_lab
 
 
@@ -263,6 +268,7 @@ def test_end_to_end_pipeline_and_zero_leakage(tmp_path: Path) -> None:
     assert FORBIDDEN_FEATURE_COLUMNS.isdisjoint(EARLY_WINDOW_FEATURE_COLUMNS)
     assert FORBIDDEN_FEATURE_COLUMNS.isdisjoint(SEQ_RAW_INPUT_COLS)
     assert FORBIDDEN_FEATURE_COLUMNS.isdisjoint(DISCOVERY_FEATURE_COLUMNS)
+    assert FORBIDDEN_FEATURE_COLUMNS.isdisjoint(MASTER5_SCHEMA.keys())
 
     lgb_res = train_lightgbm_early_baseline(trades_df)
     assert lgb_res["n_tokens"] == 6
@@ -320,16 +326,43 @@ def test_end_to_end_pipeline_and_zero_leakage(tmp_path: Path) -> None:
     assert (m_dir / "master_4_exit_calibration.parquet").exists()
     assert (m_dir / "master_4_cook_ignition_recipes.parquet").exists()
 
+    # 5b. Master Table 5: Burner-Dev Rotation Syndicate & Bridge-Wallet Registry + Causal OOS Lookup
+    m5_df, m5_wl = build_master5_burner_syndicates(
+        trades_df,
+        output_parquet_path=m_dir / "master_5_burner_syndicate_registry.parquet",
+        watchlist_json_path=pb_dir / "burner_syndicate_watchlist.json",
+    )
+    assert (m_dir / "master_5_burner_syndicate_registry.parquet").exists()
+    assert (pb_dir / "burner_syndicate_watchlist.json").exists()
+    assert m5_df.height >= 13
+    m5_tag_by_wallet = dict(zip(m5_df["wallet"].to_list(), m5_df["syndicate_tag"].to_list()))
+    m5_role_by_wallet = dict(zip(m5_df["wallet"].to_list(), m5_df["wallet_role"].to_list()))
+    for aw in cabal_alpha:
+        assert m5_role_by_wallet[aw] == "BUNDLER_BRIDGE"
+        assert m5_tag_by_wallet[aw] == "CONDITIONAL_WHITELIST_MM_SYNDICATE"
+    for rw in cabal_rugger:
+        assert m5_role_by_wallet[rw] == "BUNDLER_BRIDGE"
+        assert m5_tag_by_wallet[rw] == "BLACKLIST_BURNER_RUG_EMPIRE"
+
+    oos_bridges = compute_oos_burner_empire_bridges_by_token(trades_df)
+    for tid_k, bset in oos_bridges.items():
+        assert set(cabal_rugger).issubset(bset), f"Expected rugger bridge wallets flagged in OOS for {tid_k}"
+        assert set(cabal_alpha).isdisjoint(bset), "High-grad MM bridge wallets must never be blacklisted!"
+
     # 6. Dual-Mode Playbook Backtester
-    pb_res = run_playbook_lab(trades_df, master1_df=m1_df, master2_df=m2_df, output_dir=pb_dir)
+    pb_res = run_playbook_lab(
+        trades_df, master1_df=m1_df, master2_df=m2_df, master5_df=m5_df, output_dir=pb_dir
+    )
     rules_path = pb_dir / "auto_bot_rules.json"
     checklist_path = pb_dir / "manual_trader_checklist.md"
     assert rules_path.exists()
     assert checklist_path.exists()
 
     rules_json = json.loads(rules_path.read_text(encoding="utf-8"))
-    assert rules_json["schema_version"] == "2.0.0"
+    assert rules_json["schema_version"] == "2.1.0"
     assert "global_lethal_gates_v2" in rules_json
+    assert "blocked_L1b_burner_empire_bridge" in rules_json["global_lethal_gates_v2"]
+    assert "unmasked_fresh_burner_devs_prior0" in rules_json["global_lethal_gates_v2"]
     assert "backtest_metrics_auto_1_2_slots" in rules_json["playbook_01_early_absorption"]
     assert "shadow_metrics_manual_5_8_slots" in rules_json["playbook_01_early_absorption"]
     assert "backtest_metrics_auto_1_2_slots" in rules_json["playbook_02_final_sprint"]
@@ -399,6 +432,9 @@ def test_headless_run_all_end_to_end(tmp_path: Path) -> None:
     assert manifest["status"] == "SUCCESS"
     assert manifest["dataset"]["unique_tokens"] == 4
     pb_dir = out_root / "playbook_outputs"
+    assert (out_root / "master_tables" / "master_5_burner_syndicate_registry.parquet").exists()
+    assert (pb_dir / "burner_syndicate_watchlist.json").exists()
+    assert "master5" in manifest
     assert (pb_dir / "overnight_summary.md").exists()
     assert (pb_dir / "run_manifest.json").exists()
     assert (pb_dir / "discovered_patterns.json").exists()

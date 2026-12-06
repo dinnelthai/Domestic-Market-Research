@@ -14,7 +14,6 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import networkx as nx
 import numpy as np
 import polars as pl
 from sklearn.cluster import KMeans
@@ -32,6 +31,7 @@ from src.config import (
     assert_no_leakage_columns,
 )
 from src.master3_entry_ev import compute_delayed_fill_prices_for_token
+from src.master5_burner_syndicates import build_master5_burner_syndicates
 
 DISCOVERY_FEATURE_COLUMNS: Tuple[str, ...] = (
     "curve_pct",
@@ -608,49 +608,9 @@ def run_alpha_discovery(
             })
         archetypes_summary.sort(key=lambda x: x["total_insider_net_sol"], reverse=True)
 
-    # 3. Burner-Dev Rotation Syndicate Graph (excluding over-connected hub bots > 25 edges)
-    g_syn = nx.Graph()
-    bnd_deg: Dict[str, int] = {}
-    for d, b in bundler_links:
-        bnd_deg[b] = bnd_deg.get(b, 0) + 1
-    for d, b in bundler_links:
-        if 2 <= bnd_deg.get(b, 0) <= 25:
-            g_syn.add_edge(("DEV", d), ("BND", b))
-    spl_deg: Dict[str, int] = {}
-    for d, s in spl_links:
-        spl_deg[s] = spl_deg.get(s, 0) + 1
-    for d, s in spl_links:
-        if 2 <= spl_deg.get(s, 0) <= 20:
-            g_syn.add_edge(("DEV", d), ("SPL", s))
-
-    syndicate_list: List[Dict[str, Any]] = []
-    if len(pool_arch_rows) > 0:
-        dev_pnl_map = (
-            pl.DataFrame(pool_arch_rows)
-            .group_by("dev_wallet")
-            .agg([
-                pl.len().alias("launches"),
-                pl.col("is_grad").sum().alias("grads"),
-                pl.col("insider_net_sol").sum().alias("net_sol"),
-            ])
-        )
-        dmap = {str(r["dev_wallet"]): r for r in dev_pnl_map.iter_rows(named=True)}
-        for comp in nx.connected_components(g_syn):
-            devs = sorted([n[1] for n in comp if n[0] == "DEV"])
-            if len(devs) < 2:
-                continue
-            tot_l = sum(int(dmap.get(d, {}).get("launches", 0)) for d in devs)
-            tot_g = sum(int(dmap.get(d, {}).get("grads", 0)) for d in devs)
-            tot_net = sum(float(dmap.get(d, {}).get("net_sol", 0.0)) for d in devs)
-            if tot_l >= 2:
-                syndicate_list.append({
-                    "burner_dev_wallets_count": len(devs),
-                    "total_launches": tot_l,
-                    "graduated_count": tot_g,
-                    "total_insider_net_sol": round(tot_net, 2),
-                    "sample_burner_devs": devs[:4],
-                })
-        syndicate_list.sort(key=lambda x: x["total_insider_net_sol"], reverse=True)
+    # 3. Burner-Dev Rotation Syndicate Graph (delegated to Master Table 5 single source of truth)
+    _, m5_watchlist = build_master5_burner_syndicates(trades_df)
+    syndicate_list: List[Dict[str, Any]] = m5_watchlist.get("top_syndicates", [])
 
     payload: Dict[str, Any] = {
         "evaluated_candidate_signals": len(cand_rows),
@@ -713,15 +673,17 @@ def _render_discovery_md(payload: Dict[str, Any]) -> str:
                 f"`{a['pct_using_bump_bot']*100:.1f}%` | **`{a['total_insider_net_sol']:+.1f}`** |"
             )
 
-    lines.extend(["", "## 4. 自动顺藤摸瓜识破的「换壳烧录 Dev」隐身集团 (`Burner-Dev Syndicates`)"])
+    lines.extend(["", "## 4. 自动顺藤摸瓜识破的「换壳烧录 Dev」隐身集团 (`Master 5 Burner-Dev Syndicates`)"])
     if payload["burner_dev_rotation_syndicates"]:
-        lines.append("| 关联一次性 Dev 钱包数 | 累计发盘数 | 毕业数 | 集团内盘总净利 (SOL) | 样本烧录 Dev 地址 |")
-        lines.append("| :---: | :---: | :---: | :---: | :--- |")
-        for s in payload["burner_dev_rotation_syndicates"][:10]:
-            devs_str = ", ".join(f"`{d[:10]}...`" for d in s["sample_burner_devs"][:2])
+        lines.append("| 集团代号 | 黑/白名单定性 | 烧录 Dev 数 | 私有桥接号数 | 发盘数 | 毕业数 (率) | 集团总净利 (SOL) |")
+        lines.append("| :---: | :--- | :---: | :---: | :---: | :---: | :---: |")
+        for s in payload["burner_dev_rotation_syndicates"][:12]:
+            bridges_cnt = int(s.get("bundler_bridge_wallets_count", 0)) + int(s.get("spl_dumper_bridge_wallets_count", 0))
+            gr_pct = float(s.get("grad_rate", 0.0)) * 100.0
             lines.append(
-                f"| **{s['burner_dev_wallets_count']}** | {s['total_launches']} | {s['graduated_count']} | "
-                f"**`{s['total_insider_net_sol']:+.2f}`** | {devs_str} |"
+                f"| `{s.get('syndicate_id', 'SYN')}` | `{s.get('syndicate_tag', '')}` | "
+                f"**{s['burner_dev_wallets_count']}** | **{bridges_cnt}** | {s['total_launches']} | "
+                f"{s['graduated_count']} (`{gr_pct:.1f}%`) | **`{s['total_insider_net_sol']:+.2f}`** |"
             )
     else:
         lines.append("_当前批次未检测到多钱包共享私密捆绑号的换壳集团。_")

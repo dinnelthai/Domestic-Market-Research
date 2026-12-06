@@ -41,14 +41,16 @@
 ### Google Drive 存储规范 (`/content/drive/MyDrive/sol_meme_data/`)
 - `raw_trades.zip`：原始逐笔交易 JSON 压缩包输入
 - `parquet_clean/`：去重、序列重排、防泄露清洗后的 ZSTD Parquet 分片
-- `master_tables/`：四大核心资产母表：
+- `master_tables/`：五大核心资产母表：
   1. `master_1_wallet_cabal_tags.parquet`：无转账关联的同步非标 Gas 老鼠仓聚类（`SERIAL_RUGGER` / `STRONG_MM_CABAL` / `MIXED_SYBIL_CLUSTER`）
   2. `master_2_token_script_purity.parquet`：16 维 Transformer 操盘脚本向量 `script_emb_00..15` + `0–100` 真换手纯度分 `true_turnover_purity_score`
   3. `master_3_entry_ev_matrix.parquet`：`Auto-Bot (1–2 Slots / +3 笔成交)` 与 `Manual (5–8 Slots)` 双延迟真实滑点校准 EV 矩阵
   4. `master_4_exit_calibration.parquet` & `master_4_cook_ignition_recipes.parquet`：`<=25%` 底仓 `20%/35%/50%/70%` 出货逃顶校准与前 5 Slot 点火撬动乘数反演
+  5. `master_5_burner_syndicate_registry.parquet`：一次性换壳烧录 Dev 与专职私有桥接钱包（`BUNDLER_BRIDGE` / `SPL_DUMPER_BRIDGE`）关联图谱及黑/白名单定性表
 - `playbook_outputs/`：
-  - `auto_bot_rules.json`（`v2.0`）：五道全局致死结构前置过滤（`L1–L5`）+ 三大事件驱动特殊结构（`S1` 锁仓捆绑跟庄/全栈真换手、`S2` 全区间多买家自然共振脉冲、`S3` 极速毕业冲刺与抽六留四 1.5 段）机器参数包
-  - `manual_trader_checklist.md`（`v2.0`）：《Pure Pump.fun 内盘特殊结构作战手册》
+  - `burner_syndicate_watchlist.json`（`v2.1`）：`O(1)` 毫秒级换壳集团桥接钱包实时查询字典（区分 `BLACKLIST_BURNER_RUG_EMPIRE` 秒封黑名单与 `CONDITIONAL_WHITELIST_MM_SYNDICATE` 高毕业做市集团真/假局特征）
+  - `auto_bot_rules.json`（`v2.1`）：六道全局致死结构前置过滤（`L1` 流水线 Dev + `L1b` 样本外换壳桥接号实时识破 + `L2–L5`）+ 三大事件驱动特殊结构（`S1`、`S2`、`S3`）机器参数包
+  - `manual_trader_checklist.md`（`v2.1`）：《Pure Pump.fun 内盘特殊结构作战手册》
   - `discovered_patterns.json` & `discovery_report.md`：无先验假设自动探索引擎（样本外验证 `+EV` 子结构、高致死陷阱规则、KMeans 庄家操盘流派聚类、换壳烧录 Dev 隐身集团溯源）
 
 ---

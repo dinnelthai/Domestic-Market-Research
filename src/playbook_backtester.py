@@ -39,6 +39,7 @@ from src.config import (
 )
 from src.master1_cabal_graph import compute_out_of_sample_rugger_wallets_by_token
 from src.master3_entry_ev import compute_delayed_fill_prices_for_token
+from src.master5_burner_syndicates import compute_oos_burner_empire_bridges_by_token
 
 
 def _extract_outer_pool_benchmarks(trades_df: pl.DataFrame) -> Dict[str, Dict[str, float]]:
@@ -76,9 +77,11 @@ def _precompute_token_states(
     trades_df: pl.DataFrame,
     master1_df: pl.DataFrame | None = None,
     master2_df: pl.DataFrame | None = None,
+    master5_df: pl.DataFrame | None = None,
 ) -> List[Dict[str, Any]]:
     """Precompute strictly causal tick-by-tick microstructure & lethal-gate arrays per token."""
     oos_ruggers_by_token = compute_out_of_sample_rugger_wallets_by_token(trades_df, master1_df)
+    oos_burner_bridges_by_token = compute_oos_burner_empire_bridges_by_token(trades_df)
     cabal_wallets: Set[str] = set()
     if master1_df is not None and master1_df.height > 0:
         cabal_wallets = set(master1_df["wallet"].to_list())
@@ -147,10 +150,13 @@ def _precompute_token_states(
         sw_indices: List[int] = []
         spl_disp_at_sw: List[int] = []
         zbd_at_sw: List[bool] = []
+        spl_bridge_hit_at_sw: List[bool] = []
         spl_cnt = 0
         zbd_seen = False
+        spl_bridge_hit = False
         wb_map: Dict[str, float] = {}
         ws_map: Dict[str, float] = {}
+        burner_bridges_for_tok = oos_burner_bridges_by_token.get(tid, set())
 
         for k in range(part.height):
             tt_k = int(all_tt[k])
@@ -162,6 +168,8 @@ def _precompute_token_states(
                 )
                 if not is_mig and rcv_k not in KNOWN_NON_MIGRATION_RECEIVERS and all_toks[k] >= 1_000_000.0:
                     spl_cnt += 1
+                    if has_gen and w_k == dev_w and rcv_k in burner_bridges_for_tok:
+                        spl_bridge_hit = True
                 continue
             if tt_k not in (TRADE_TYPE_BUY, TRADE_TYPE_SELL) or not all_valid[k] or all_prices[k] <= 0:
                 continue
@@ -171,9 +179,12 @@ def _precompute_token_states(
                 ws_map[w_k] = ws_map.get(w_k, 0.0) + float(all_toks[k])
                 if ws_map[w_k] > wb_map.get(w_k, 0.0) * 1.10 + 1_500_000.0 and all_sols[k] >= 0.15:
                     zbd_seen = True
+                    if has_gen and w_k in burner_bridges_for_tok:
+                        spl_bridge_hit = True
             sw_indices.append(k)
             spl_disp_at_sw.append(spl_cnt)
             zbd_at_sw.append(zbd_seen)
+            spl_bridge_hit_at_sw.append(spl_bridge_hit)
 
         n = len(sw_indices)
         if n < 5:
@@ -202,6 +213,7 @@ def _precompute_token_states(
         s01_wallet_cnt = np.zeros(n, dtype=np.int32)
         s01_mid_bleed = np.zeros(n, dtype=bool)
         seen_serial_rugger = np.zeros(n, dtype=bool)
+        seen_burner_empire_bridge = np.zeros(n, dtype=bool)
 
         consec_inflow_slots = np.zeros(n, dtype=np.int64)
         support_sol_reserve = np.zeros(n, dtype=np.float64)
@@ -227,6 +239,7 @@ def _precompute_token_states(
         cabal_net_tokens = 0.0
         rugger_wallets_for_tok = oos_ruggers_by_token.get(tid, set())
         rugger_seen_flag = dev_w in rugger_wallets_for_tok
+        burner_seen_flag = dev_w in burner_bridges_for_tok
 
         peak_curve_so_far = 0.0
         peak_time_so_far = int(btimes[0])
@@ -256,6 +269,22 @@ def _precompute_token_states(
             tok = float(toks[i])
             cpct = float(curve_pcts[i])
             bid = int(block_ids[i])
+
+            if (
+                has_gen
+                and (
+                    (
+                        tt == TRADE_TYPE_BUY
+                        and slots_since[i] <= 2
+                        and not mevs[i]
+                        and sol >= 0.15
+                        and w in burner_bridges_for_tok
+                    )
+                    or spl_bridge_hit_at_sw[i]
+                )
+            ):
+                burner_seen_flag = True
+            seen_burner_empire_bridge[i] = burner_seen_flag
 
             if (
                 w in rugger_wallets_for_tok
@@ -416,6 +445,7 @@ def _precompute_token_states(
                 "consec_inflow_slots": consec_inflow_slots,
                 "support_sol_reserve": support_sol_reserve,
                 "seen_serial_rugger": seen_serial_rugger,
+                "seen_burner_empire_bridge": seen_burner_empire_bridge,
                 "early_float_turnover": early_float_turnover,
                 "buyer_dispersion": buyer_dispersion,
                 "org_buyers_cnt": org_buyers_cnt,
@@ -524,8 +554,10 @@ def _passes_global_lethal_gates(
     max_prior_launches: int = 1,
     small_sample: bool = False,
 ) -> bool:
-    """Enforce the 5 Global Lethal Gates causally at swap index i."""
+    """Enforce the Global Lethal Gates (including L1b OOS Burner-Empire Bridge Unmasking) causally at swap i."""
     if not small_sample and st["dev_prior_launches"] > max_prior_launches:
+        return False
+    if not small_sample and bool(st["seen_burner_empire_bridge"][i]):
         return False
     if st["spl_disp"][i] > 0 or bool(st["zbd"][i]):
         return False
@@ -543,16 +575,27 @@ def run_playbook_lab(
     trades_df: pl.DataFrame,
     master1_df: pl.DataFrame | None = None,
     master2_df: pl.DataFrame | None = None,
+    master5_df: pl.DataFrame | None = None,
     output_dir: str | Path | None = None,
 ) -> Dict[str, Any]:
-    """Execute v2.0 Special-Structure Playbook grid search with Global 5-Gate Lethal Filters."""
-    states = _precompute_token_states(trades_df, master1_df=master1_df, master2_df=master2_df)
+    """Execute v2.1 Special-Structure Playbook grid search with Global Lethal Filters + Burner Bridge Unmasking."""
+    states = _precompute_token_states(
+        trades_df, master1_df=master1_df, master2_df=master2_df, master5_df=master5_df
+    )
     small_sample = len(states) <= 15
 
     # Count lethal gate interceptions across candidate >=20% curve tokens for audit transparency
     gate_stats = {
         "evaluated_tokens": len(states),
         "blocked_L1_serial_factory_dev": sum(1 for st in states if st["dev_prior_launches"] >= 1),
+        "blocked_L1b_burner_empire_bridge": sum(
+            1 for st in states if np.any(st["seen_burner_empire_bridge"])
+        ),
+        "unmasked_fresh_burner_devs_prior0": sum(
+            1
+            for st in states
+            if st["dev_prior_launches"] == 0 and np.any(st["seen_burner_empire_bridge"])
+        ),
         "blocked_L2_spl_wash_or_zerobuy_dump": sum(1 for st in states if np.any(st["spl_disp"] > 0) or np.any(st["zbd"])),
         "blocked_L3_serial_rugger_cabal": sum(1 for st in states if np.any(st["seen_serial_rugger"])),
         "blocked_L4_bundle_mid_bleed_5_70pct": sum(1 for st in states if np.any(st["s01_mid_bleed"])),
@@ -870,8 +913,8 @@ def run_playbook_lab(
     }
 
     auto_bot_payload: Dict[str, Any] = {
-        "schema_version": "2.0.0",
-        "architecture": "Event-Driven Special Structures + 5-Gate Global Lethal Filter",
+        "schema_version": "2.1.0",
+        "architecture": "Event-Driven Special Structures + 6-Gate Global Lethal Filter (with OOS Burner Bridge Unmasking)",
         "latency_profile": "auto_1_2_slots (1-2 slots OR >= +3 trades realistic fill)",
         "global_lethal_gates_v2": gate_stats,
         "playbook_01_early_absorption": {
@@ -934,16 +977,16 @@ def _render_manual_checklist_md(
     wl = pb3_summary["healthy_partial_hold_rule"]["outer_1_5_whitelist"]
     wl_preview = ", ".join(f"`{x['token_id'][:12]}...`" for x in wl[:5]) if wl else "暂无满足严苛高纯度样本"
 
-    return f"""# Pure Pump.fun 内盘特殊结构作战手册 v2.0（致死结构前置过滤版）
+    return f"""# Pure Pump.fun 内盘特殊结构作战手册 v2.1（致死结构 + 换壳桥接号实时识破版）
 
-> **评估纯内盘标的基数**：`{gate_stats['evaluated_tokens']}` 个 | **前置致死拦截**：流水线 Dev `{gate_stats['blocked_L1_serial_factory_dev']}` 个 · SPL 洗筹/白号偷卖 `{gate_stats['blocked_L2_spl_wash_or_zerobuy_dump']}` 个 · 惯犯团伙 `{gate_stats['blocked_L3_serial_rugger_cabal']}` 个 · 捆绑半途派发(`5%-70%`) `{gate_stats['blocked_L4_bundle_mid_bleed_5_70pct']}` 个 · 低分散假量 `{gate_stats['blocked_L5_low_dispersion_wash']}` 个。
+> **评估纯内盘标的基数**：`{gate_stats['evaluated_tokens']}` 个 | **前置致死拦截**：流水线 Dev `{gate_stats['blocked_L1_serial_factory_dev']}` 个 · 换壳集团私有桥接号 `{gate_stats['blocked_L1b_burner_empire_bridge']}` 个（其中识破伪装首盘新人 Dev `{gate_stats['unmasked_fresh_burner_devs_prior0']}` 个） · SPL 洗筹/白号偷卖 `{gate_stats['blocked_L2_spl_wash_or_zerobuy_dump']}` 个 · 惯犯团伙 `{gate_stats['blocked_L3_serial_rugger_cabal']}` 个 · 捆绑半途派发(`5%-70%`) `{gate_stats['blocked_L4_bundle_mid_bleed_5_70pct']}` 个 · 低分散假量 `{gate_stats['blocked_L5_low_dispersion_wash']}` 个。
 
 ---
 
 ## 核心作战铁律（抛弃死板刻度，只打 3 类高胜率特殊结构）
 
-1. **前置五道免死金牌（触发任意一条直接跳过）**
-   - 跳过同小时连发多盘的流水线 Dev；跳过发生过 `SPL 转账分仓` 或 `零买入白号砸盘` 的盘；跳过买家分散度 `< 0.40` 的假热闹对倒盘；**跳过 Slot 0/1 捆绑组处于 `5%–70%` 半途温水派发态的盘（两头留：只做 `0%` 锁死格局 或 `>=75%` 全换手完毕）**。
+1. **前置六道免死金牌（触发任意一条直接跳过）**
+   - 跳过同小时连发多盘的流水线 Dev；**跳过命中 `Master 5` 黑名单换壳集团私有桥接号（`BUNDLER_BRIDGE` / `SPL_DUMPER_BRIDGE`）的伪装首盘**；跳过发生过 `SPL 转账分仓` 或 `零买入白号砸盘` 的盘；跳过买家分散度 `< 0.40` 的假热闹对倒盘；**跳过 Slot 0/1 捆绑组处于 `5%–70%` 半途温水派发态的盘（两头留：只做 `0%` 锁死格局 或 `>=75%` 全换手完毕）**。
 2. **结构 S1：重装捆绑锁仓跟庄 & 真·全栈换血（`18%–65%` 曲线）**
    - **触发条件**：Slot 0/1 重装捆绑落地 `>={p1['bundle_zero_sell_wait_sec']}s` 仍保持 **`0%` 偷卖**（或全栈已吐出 `>={int(p1['clean_fullstack_offload_min']*100)}%`），且近 10s 涌入 `>={p1['min_u10s_unique_buyers']}` 个独立真买家站上 VWAP；**一旦内部人打出第 1 笔卖单毫秒级抢跑清仓**。
    - **人工 5–8 Slots 表现**：`{m1['trades']}` 笔 | 胜率 `{m1['win_rate']*100:.1f}%` | 平均 EV `{m1['mean_ev_pct']:+.2f}%` | PF `{m1['profit_factor']:.2f}`。

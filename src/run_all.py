@@ -37,6 +37,7 @@ from src.master3_entry_ev import (
     train_lightgbm_early_baseline,
 )
 from src.master4_exit_and_cook import build_master4_all
+from src.master5_burner_syndicates import build_master5_burner_syndicates
 from src.playbook_backtester import run_playbook_lab
 
 
@@ -246,9 +247,10 @@ def _build_overnight_summary_md(manifest: Dict[str, Any]) -> str:
         f"- 清洗后总事件数：**{stats['total_events']:,}**（纯内盘 **{stats['inner_events']:,}** / 毕业后外盘隔离 **{stats['outer_events']:,}**）",
         f"- 早期防泄露基线：`{manifest['baseline'].get('model_backend')}` | CV AUC = `{manifest['baseline'].get('cv_auc')}`",
         "",
-        "## 2. 四大母表摘要",
+        "## 2. 五大母表摘要",
         f"- **母表 1（跨币非标 Gas 庄家团伙）**：识别 **{m1['cabal_clusters']}** 个团伙，覆盖 **{m1['cabal_wallets']}** 个钱包",
         f"- **母表 2（真换手纯度）**：中位数纯度分 **{m2['median_purity_score']:.2f}**，中位数同区块对倒率 **{m2['median_wash_ratio']:.3f}**",
+        f"- **母表 5（换壳烧录 Dev & 私有桥接号图谱）**：识破 **{manifest.get('master5', {}).get('total_syndicates', 0)}** 个换壳集团（黑名单集团 **{manifest.get('master5', {}).get('blacklist_syndicates', 0)}** 个 / 高胜率做市白名单集团 **{manifest.get('master5', {}).get('conditional_mm_syndicates', 0)}** 个），入库监控钱包 **{manifest.get('master5', {}).get('indexed_wallets', 0)}** 个",
         "",
         "## 3. 三段式双延迟战法结论",
     ]
@@ -282,6 +284,8 @@ def _build_overnight_summary_md(manifest: Dict[str, Any]) -> str:
             "- `master_tables/master_3_entry_ev_matrix.parquet`",
             "- `master_tables/master_4_exit_calibration.parquet`",
             "- `master_tables/master_4_cook_ignition_recipes.parquet`",
+            "- `master_tables/master_5_burner_syndicate_registry.parquet`",
+            "- `playbook_outputs/burner_syndicate_watchlist.json`",
             "- `playbook_outputs/auto_bot_rules.json`",
             "- `playbook_outputs/manual_trader_checklist.md`",
             "- `playbook_outputs/discovered_patterns.json`",
@@ -384,15 +388,21 @@ def run_full_pipeline(
         trades_df,
         master_tables_dir=paths.master_tables_dir,
     )
+    m5_df, m5_watchlist = build_master5_burner_syndicates(
+        trades_df,
+        output_parquet_path=paths.master_tables_dir / "master_5_burner_syndicate_registry.parquet",
+        watchlist_json_path=paths.playbook_outputs_dir / "burner_syndicate_watchlist.json",
+    )
     t_stage02 = time.time() - t1
     logger.info(
-        "[Stage 02 Done] %.2fs | m1_wallets=%d | m2_tokens=%d | m3_rows=%d | m4_exit=%d | m4_cook=%d",
+        "[Stage 02 Done] %.2fs | m1_wallets=%d | m2_tokens=%d | m3_rows=%d | m4_exit=%d | m4_cook=%d | m5_wallets=%d",
         t_stage02,
         m1_df.height,
         m2_df.height,
         m3_df.height,
         m4_exit_df.height,
         m4_cook_df.height,
+        m5_df.height,
     )
 
     # ---------------- Stage 03: Playbook Lab & Dashboard ----------------
@@ -401,6 +411,7 @@ def run_full_pipeline(
         trades_df=trades_df,
         master1_df=m1_df,
         master2_df=m2_df,
+        master5_df=m5_df,
         output_dir=paths.playbook_outputs_dir,
     )
     discovery_results = run_alpha_discovery(
@@ -450,6 +461,7 @@ def run_full_pipeline(
             "median_purity_score": float(m2_df["true_turnover_purity_score"].median() or 0.0) if m2_df.height > 0 else 0.0,
             "median_wash_ratio": float(m2_df["same_slot_wash_ratio"].median() or 0.0) if m2_df.height > 0 else 0.0,
         },
+        "master5": m5_watchlist["summary"],
         "playbooks": lab_results["auto_bot_rules"],
         "discovery": discovery_results,
     }
