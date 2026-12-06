@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 import nbformat
 import pytest
 
+from src.alpha_discovery import DISCOVERY_FEATURE_COLUMNS, run_alpha_discovery
 from src.config import FORBIDDEN_FEATURE_COLUMNS
 from src.etl_parquet import (
     EARLY_WINDOW_FEATURE_COLUMNS,
@@ -261,6 +262,7 @@ def test_end_to_end_pipeline_and_zero_leakage(tmp_path: Path) -> None:
     assert FORBIDDEN_FEATURE_COLUMNS.isdisjoint(feat_cols)
     assert FORBIDDEN_FEATURE_COLUMNS.isdisjoint(EARLY_WINDOW_FEATURE_COLUMNS)
     assert FORBIDDEN_FEATURE_COLUMNS.isdisjoint(SEQ_RAW_INPUT_COLS)
+    assert FORBIDDEN_FEATURE_COLUMNS.isdisjoint(DISCOVERY_FEATURE_COLUMNS)
 
     lgb_res = train_lightgbm_early_baseline(trades_df)
     assert lgb_res["n_tokens"] == 6
@@ -326,12 +328,23 @@ def test_end_to_end_pipeline_and_zero_leakage(tmp_path: Path) -> None:
     assert checklist_path.exists()
 
     rules_json = json.loads(rules_path.read_text(encoding="utf-8"))
+    assert rules_json["schema_version"] == "2.0.0"
+    assert "global_lethal_gates_v2" in rules_json
     assert "backtest_metrics_auto_1_2_slots" in rules_json["playbook_01_early_absorption"]
     assert "shadow_metrics_manual_5_8_slots" in rules_json["playbook_01_early_absorption"]
     assert "backtest_metrics_auto_1_2_slots" in rules_json["playbook_02_final_sprint"]
     assert "shadow_metrics_manual_5_8_slots" in rules_json["playbook_02_final_sprint"]
     assert pb_res["pb1_grid"][0]["auto_1_2_slots"] is not None
     assert pb_res["pb1_grid"][0]["manual_5_8_slots"] is not None
+
+    # 7. Automated Alpha & Lethal Pattern Discovery Engine
+    disc_res = run_alpha_discovery(trades_df, output_dir=pb_dir)
+    assert (pb_dir / "discovered_patterns.json").exists()
+    assert (pb_dir / "discovery_report.md").exists()
+    assert "discovered_alpha_structures" in disc_res
+    assert "discovered_lethal_structures" in disc_res
+    assert "unsupervised_pool_archetypes" in disc_res
+    assert "burner_dev_rotation_syndicates" in disc_res
 
 
 def test_colab_notebooks_valid_structure() -> None:
@@ -388,6 +401,8 @@ def test_headless_run_all_end_to_end(tmp_path: Path) -> None:
     pb_dir = out_root / "playbook_outputs"
     assert (pb_dir / "overnight_summary.md").exists()
     assert (pb_dir / "run_manifest.json").exists()
+    assert (pb_dir / "discovered_patterns.json").exists()
+    assert (pb_dir / "discovery_report.md").exists()
     assert (pb_dir / "stage01_etl_and_lgbm_baseline.png").exists()
     assert (pb_dir / "solana_inner_pool_quant_dashboard.png").exists()
 

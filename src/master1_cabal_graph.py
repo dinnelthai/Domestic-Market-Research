@@ -265,6 +265,21 @@ def compute_out_of_sample_rugger_wallets_by_token(
     if swaps.height == 0:
         return {}
 
+    # Exclude market-wide public sniper/arbitrage bots (>=100 tokens when dataset >=500 tokens)
+    n_all_tokens = int(inner_df["token_id"].n_unique())
+    public_bot_wallets: Set[str] = set()
+    if n_all_tokens >= 500 and "wallet_tokens_traded" in master1_df.columns:
+        public_bot_wallets = set(
+            master1_df.filter(pl.col("wallet_tokens_traded") >= 100)["wallet"].to_list()
+        )
+    eff_master1 = (
+        master1_df.filter(~pl.col("wallet").is_in(list(public_bot_wallets)))
+        if public_bot_wallets
+        else master1_df
+    )
+    if eff_master1.height == 0:
+        return {}
+
     token_times = dict(
         inner_df.group_by("token_id")
         .agg(
@@ -278,12 +293,12 @@ def compute_out_of_sample_rugger_wallets_by_token(
     )
 
     cabal_members: Dict[str, Set[str]] = {}
-    for r in master1_df.select(["cabal_id", "wallet"]).iter_rows(named=True):
+    for r in eff_master1.select(["cabal_id", "wallet"]).iter_rows(named=True):
         cabal_members.setdefault(str(r["cabal_id"]), set()).add(str(r["wallet"]))
 
     cabal_tok_stats = (
         swaps.join(
-            master1_df.select(["wallet", "cabal_id"]),
+            eff_master1.select(["wallet", "cabal_id"]),
             left_on="trader_wallet",
             right_on="wallet",
             how="inner",
@@ -325,7 +340,7 @@ def compute_out_of_sample_rugger_wallets_by_token(
     # Also associate tokens whose dev_wallet belongs to a cabal
     wallet_to_cabal = {
         str(r["wallet"]): str(r["cabal_id"])
-        for r in master1_df.select(["wallet", "cabal_id"]).iter_rows(named=True)
+        for r in eff_master1.select(["wallet", "cabal_id"]).iter_rows(named=True)
     }
     if "dev_wallet" in inner_df.columns:
         for r in inner_df.select(["token_id", "dev_wallet"]).unique().iter_rows(named=True):

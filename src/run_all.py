@@ -27,6 +27,7 @@ import matplotlib.pyplot as plt
 import polars as pl
 import seaborn as sns
 
+from src.alpha_discovery import run_alpha_discovery
 from src.config import StoragePaths
 from src.etl_parquet import convert_json_dir_to_parquet, extract_archive_to_nvme
 from src.master1_cabal_graph import build_master1_cabal_tags
@@ -259,9 +260,22 @@ def _build_overnight_summary_md(manifest: Dict[str, Any]) -> str:
             lines.append("```")
             lines.append("")
 
+    disc = manifest.get("discovery", {})
+    if disc:
+        lines.extend(
+            [
+                "## 4. 自动微观结构探索与规律发现 (`Alpha Discovery`)",
+                f"- 候选信号扫描点：`{disc.get('evaluated_candidate_signals', 0):,}`",
+                f"- 样本外验证 +EV 特殊子结构：**{len(disc.get('discovered_alpha_structures', []))}** 条",
+                f"- 样本外验证高致死陷阱规则：**{len(disc.get('discovered_lethal_structures', []))}** 条",
+                f"- 无监督庄家操盘聚类流派：**{len(disc.get('unsupervised_pool_archetypes', []))}** 类 | 识破换壳烧录 Dev 集团：**{len(disc.get('burner_dev_rotation_syndicates', []))}** 个",
+                "",
+            ]
+        )
+
     lines.extend(
         [
-            "## 4. 交付产物清单",
+            "## 5. 交付产物清单",
             "- `parquet_clean/trades_part_*.parquet`",
             "- `master_tables/master_1_wallet_cabal_tags.parquet`",
             "- `master_tables/master_2_token_script_purity.parquet`",
@@ -270,6 +284,8 @@ def _build_overnight_summary_md(manifest: Dict[str, Any]) -> str:
             "- `master_tables/master_4_cook_ignition_recipes.parquet`",
             "- `playbook_outputs/auto_bot_rules.json`",
             "- `playbook_outputs/manual_trader_checklist.md`",
+            "- `playbook_outputs/discovered_patterns.json`",
+            "- `playbook_outputs/discovery_report.md`",
             "- `playbook_outputs/stage01_etl_and_lgbm_baseline.png`",
             "- `playbook_outputs/solana_inner_pool_quant_dashboard.png`",
             "- `playbook_outputs/run_manifest.json`",
@@ -387,6 +403,10 @@ def run_full_pipeline(
         master2_df=m2_df,
         output_dir=paths.playbook_outputs_dir,
     )
+    discovery_results = run_alpha_discovery(
+        trades_df=trades_df,
+        output_dir=paths.playbook_outputs_dir,
+    )
     _save_dashboard_chart(
         m2_df=m2_df,
         m3_df=m3_df,
@@ -431,6 +451,7 @@ def run_full_pipeline(
             "median_wash_ratio": float(m2_df["same_slot_wash_ratio"].median() or 0.0) if m2_df.height > 0 else 0.0,
         },
         "playbooks": lab_results["auto_bot_rules"],
+        "discovery": discovery_results,
     }
 
     manifest_path = paths.playbook_outputs_dir / "run_manifest.json"

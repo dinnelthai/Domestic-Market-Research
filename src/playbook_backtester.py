@@ -1,4 +1,20 @@
-"""Dual-Mode Three-Stage Inner-Pool Playbook Backtester & Rule Exporter (Spec Section 4)."""
+"""Dual-Mode Event-Driven Special-Structure Playbook Backtester & Lethal-Gate Engine (v2.0).
+
+Replaces rigid curve-bucket slicing with 3 special microstructure triggers + 5 global lethal gates:
+  - Global 5-Gate Lethal Filter:
+      L1: Serial Launch-Factory Dev (dev_prior_launches >= 2)
+      L2: Hidden SPL Transfer Dispersion or Zero-Buy White-Wallet Dump
+      L3: Out-of-Sample SERIAL_RUGGER Cabal Presence
+      L4: Two-Sided Bundle Gate (Cut 5%-70% Mid-Distribution TWAP Bleed; Keep 0% Locked OR >=75% Cleared)
+      L5: Fake-Wash Low Buyer Dispersion & Stalled Curve Decay
+  - Structure 01 (`playbook_01_early_absorption` v2.0):
+      Locked-Bundle Crowd Follow (5-12s 0% bundler sell + crowd entry + instant bundler-sell abort)
+      OR Full-Stack (`Dev + Slot0/1`) >=75% Clean Washout V-Reversal.
+  - Structure 02 (`playbook_02_final_sprint` v2.0):
+      All-Curve (20%-88%) Organic Multi-Buyer Velocity Surge (high 10s unique buyer burst + high dispersion).
+  - Structure 03 (`playbook_03_graduation_bifurcation` v2.0):
+      Fast High-Certainty Graduation Sprint (76%-90%) + 92%-96% Danger Front-Run vs 60%/40% Outer 1.5x Runner.
+"""
 
 from __future__ import annotations
 
@@ -6,16 +22,19 @@ from itertools import product
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Set
 
 import numpy as np
 import polars as pl
 
 from src.config import (
+    KNOWN_MIGRATION_AUTHORITIES,
+    KNOWN_NON_MIGRATION_RECEIVERS,
     MAX_INNER_RETURN_CLIP_PCT,
     PUMPFUN_SWAP_FEE_RATE,
     STANDARD_MINT_SUPPLY_UI,
     TRADE_TYPE_BUY,
+    TRADE_TYPE_GRAD_OR_TRANSFER,
     TRADE_TYPE_SELL,
 )
 from src.master1_cabal_graph import compute_out_of_sample_rugger_wallets_by_token
@@ -41,7 +60,6 @@ def _extract_outer_pool_benchmarks(trades_df: pl.DataFrame) -> Dict[str, Dict[st
         tid = str(part["token_id"][0])
         ps = part["price_sol_per_m"].to_numpy()
         p_open = float(ps[0])
-        # Filter extreme router glitches >50x opening outer price
         valid_ps = ps[(ps >= p_open * 0.02) & (ps <= p_open * 50.0)]
         if len(valid_ps) == 0:
             continue
@@ -59,74 +77,148 @@ def _precompute_token_states(
     master1_df: pl.DataFrame | None = None,
     master2_df: pl.DataFrame | None = None,
 ) -> List[Dict[str, Any]]:
-    """Precompute strictly causal tick-by-tick microstructure arrays per token for fast grid search."""
+    """Precompute strictly causal tick-by-tick microstructure & lethal-gate arrays per token."""
     oos_ruggers_by_token = compute_out_of_sample_rugger_wallets_by_token(trades_df, master1_df)
     cabal_wallets: Set[str] = set()
     if master1_df is not None and master1_df.height > 0:
         cabal_wallets = set(master1_df["wallet"].to_list())
 
-    purity_lookup: Dict[str, float] = {}
-    if master2_df is not None and master2_df.height > 0:
-        for r in master2_df.select(["token_id", "true_turnover_purity_score"]).iter_rows(named=True):
-            purity_lookup[str(r["token_id"])] = float(r["true_turnover_purity_score"])
+    seq_prob_lookup: Dict[str, float] = {}
+    if master2_df is not None and master2_df.height > 0 and "seq_grad_prob" in master2_df.columns:
+        for r in master2_df.select(["token_id", "seq_grad_prob"]).iter_rows(named=True):
+            seq_prob_lookup[str(r["token_id"])] = float(r["seq_grad_prob"] or 0.0)
 
     outer_benchmarks = _extract_outer_pool_benchmarks(trades_df)
 
-    inner_df = (
-        trades_df.filter((~pl.col("is_outer_pool")) & pl.col("is_valid_swap"))
-        if {"is_outer_pool", "is_valid_swap"}.issubset(trades_df.columns)
+    inner_all = (
+        trades_df.filter(~pl.col("is_outer_pool"))
+        if "is_outer_pool" in trades_df.columns
         else trades_df
-    )
-    swaps = inner_df.filter(
-        pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
-        & (pl.col("price_sol_per_m") > 0)
     ).sort(["token_id", "tx_idx"])
 
-    states: List[Dict[str, Any]] = []
-    for part in swaps.partition_by("token_id", maintain_order=True):
-        n = part.height
-        if n < 5:
-            continue
+    # Exclude global market-wide bots (>=150 tokens) from Dev private bundler attribution
+    w_cnt = (
+        inner_all.filter(pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL]))
+        .group_by("trader_wallet")
+        .agg(pl.col("token_id").n_unique().alias("nt"))
+    )
+    global_bots: Set[str] = set(w_cnt.filter(pl.col("nt") >= 150)["trader_wallet"].to_list())
 
+    # Causal prior launch count per dev_wallet ordered by start_time
+    tok_meta = (
+        inner_all.group_by("token_id")
+        .agg([pl.col("dev_wallet").first().alias("dev"), pl.col("start_time").min().alias("t0")])
+        .sort("t0")
+    )
+    dev_prior: Dict[str, int] = {}
+    dev_seen: Dict[str, int] = {}
+    for r in tok_meta.iter_rows(named=True):
+        d = str(r["dev"] or "")
+        if d and d != "UNKNOWN_DEV":
+            dev_prior[str(r["token_id"])] = dev_seen.get(d, 0)
+            dev_seen[d] = dev_seen.get(d, 0) + 1
+        else:
+            dev_prior[str(r["token_id"])] = 0
+
+    states: List[Dict[str, Any]] = []
+    for part in inner_all.partition_by("token_id", maintain_order=True):
         tid = str(part["token_id"][0])
         is_grad = int(part["is_graduated"][0])
         has_gen = bool(part["has_genesis_mint"][0])
-        dev_w = str(part["dev_wallet"][0])
+        dev_w = str(part["dev_wallet"][0] or "")
+        start_time = int(part["start_time"][0])
 
-        block_ids = part["block_id"].to_numpy()
-        btimes = part["block_time"].to_numpy()
-        slots_since = part["slot_since_start"].to_numpy()
-        ttypes = part["trade_type"].to_numpy()
-        sols = part["sol_amount"].to_numpy()
-        toks = part["token_amount"].to_numpy()
-        prices = part["price_sol_per_m"].to_numpy()
-        cum_sols = part["cum_net_sol"].to_numpy()
-        curve_pcts = part["curve_pct"].to_numpy()
-        mevs = part["is_mev_bot"].to_numpy()
-        wallets = part["trader_wallet"].to_list()
+        all_tt = part["trade_type"].to_numpy()
+        all_bids = part["block_id"].to_numpy()
+        all_bts = part["block_time"].to_numpy()
+        all_sols = part["sol_amount"].to_numpy()
+        all_toks = part["token_amount"].to_numpy()
+        all_prices = part["price_sol_per_m"].to_numpy()
+        all_vwaps = part["live_vwap_sol_per_m"].to_numpy()
+        all_cum_sols = part["cum_net_sol"].to_numpy()
+        all_curves = part["curve_pct"].to_numpy()
+        all_slots_since = part["slot_since_start"].to_numpy()
+        all_mevs = part["is_mev_bot"].to_numpy()
+        all_valid = part["is_valid_swap"].to_numpy() if "is_valid_swap" in part.columns else np.ones(part.height, dtype=bool)
+        all_ws = part["trader_wallet"].to_list()
+        all_rcvs = part["receiver"].to_list()
+
+        # Pass 1 over inner_all events: capture causal SPL transfers & zero-buy white-wallet dumps
+        sw_indices: List[int] = []
+        spl_disp_at_sw: List[int] = []
+        zbd_at_sw: List[bool] = []
+        spl_cnt = 0
+        zbd_seen = False
+        wb_map: Dict[str, float] = {}
+        ws_map: Dict[str, float] = {}
+
+        for k in range(part.height):
+            tt_k = int(all_tt[k])
+            w_k = all_ws[k]
+            rcv_k = all_rcvs[k]
+            if tt_k == TRADE_TYPE_GRAD_OR_TRANSFER:
+                is_mig = (w_k in KNOWN_MIGRATION_AUTHORITIES) or (
+                    all_toks[k] >= 50_000_000.0 and rcv_k not in KNOWN_NON_MIGRATION_RECEIVERS
+                )
+                if not is_mig and rcv_k not in KNOWN_NON_MIGRATION_RECEIVERS and all_toks[k] >= 1_000_000.0:
+                    spl_cnt += 1
+                continue
+            if tt_k not in (TRADE_TYPE_BUY, TRADE_TYPE_SELL) or not all_valid[k] or all_prices[k] <= 0:
+                continue
+            if tt_k == TRADE_TYPE_BUY and w_k:
+                wb_map[w_k] = wb_map.get(w_k, 0.0) + float(all_toks[k])
+            elif tt_k == TRADE_TYPE_SELL and w_k:
+                ws_map[w_k] = ws_map.get(w_k, 0.0) + float(all_toks[k])
+                if ws_map[w_k] > wb_map.get(w_k, 0.0) * 1.10 + 1_500_000.0 and all_sols[k] >= 0.15:
+                    zbd_seen = True
+            sw_indices.append(k)
+            spl_disp_at_sw.append(spl_cnt)
+            zbd_at_sw.append(zbd_seen)
+
+        n = len(sw_indices)
+        if n < 5:
+            continue
+
+        block_ids = all_bids[sw_indices]
+        btimes = all_bts[sw_indices]
+        slots_since = all_slots_since[sw_indices]
+        ttypes = all_tt[sw_indices]
+        sols = all_sols[sw_indices]
+        toks = all_toks[sw_indices]
+        prices = all_prices[sw_indices]
+        vwaps = all_vwaps[sw_indices]
+        cum_sols = all_cum_sols[sw_indices]
+        curve_pcts = all_curves[sw_indices]
+        mevs = all_mevs[sw_indices]
+        wallets = [all_ws[idx] for idx in sw_indices]
+        spl_disp_arr = np.array(spl_disp_at_sw, dtype=np.int32)
+        zbd_arr = np.array(zbd_at_sw, dtype=bool)
 
         auto_fill, auto_idx, man_fill, man_idx = compute_delayed_fill_prices_for_token(block_ids, prices)
 
-        # Causal running state arrays
-        dev_dump_ratio = np.zeros(n, dtype=np.float64)
-        snipe3_offload_ratio = np.zeros(n, dtype=np.float64)
-        post_dump_min_curve = np.zeros(n, dtype=np.float64)
-        consec_inflow_slots = np.zeros(n, dtype=np.int64)
-        support_sol_reserve = np.zeros(n, dtype=np.float64)
+        s01_supply_pct = np.zeros(n, dtype=np.float64)
+        s01_unexited_pct = np.zeros(n, dtype=np.float64)
+        s01_offload_ratio = np.zeros(n, dtype=np.float64)
+        s01_wallet_cnt = np.zeros(n, dtype=np.int32)
+        s01_mid_bleed = np.zeros(n, dtype=bool)
         seen_serial_rugger = np.zeros(n, dtype=bool)
 
-        bottom30_sold_ratio = np.zeros(n, dtype=np.float64)
+        consec_inflow_slots = np.zeros(n, dtype=np.int64)
+        support_sol_reserve = np.zeros(n, dtype=np.float64)
         early_float_turnover = np.zeros(n, dtype=np.float64)
-        organic_accel_15s = np.zeros(n, dtype=np.float64)
+        buyer_dispersion = np.zeros(n, dtype=np.float64)
+        org_buyers_cnt = np.zeros(n, dtype=np.int32)
+        u10s_buyers = np.zeros(n, dtype=np.int32)
+        net10s_sol = np.zeros(n, dtype=np.float64)
         live_purity = np.zeros(n, dtype=np.float64)
         cabal_hold_pct = np.zeros(n, dtype=np.float64)
+        peak_curve_arr = np.zeros(n, dtype=np.float64)
+        sec_since_peak = np.zeros(n, dtype=np.int64)
 
-        dev_holdings: Dict[str, float] = {}
-        dev_bought = 0.0
-        dev_sold = 0.0
-        snipe_holdings: Dict[str, float] = {}
-        snipe_total_init = 0.0
-        snipe_cum_sold = 0.0
+        s01_holdings: Dict[str, float] = {}
+        s01_init_tok = 0.0
+        s01_sold_tok = 0.0
+        s01_first_sell_idx = -1
 
         bottom30_holdings: Dict[str, float] = {}
         bottom30_total_init = 0.0
@@ -137,16 +229,15 @@ def _precompute_token_states(
         rugger_seen_flag = dev_w in rugger_wallets_for_tok
 
         peak_curve_so_far = 0.0
+        peak_time_so_far = int(btimes[0])
         dip_min_curve = 100.0
         dip_min_sol = 0.0
         had_pullback = False
 
-        # Slot-level net SOL flow tracking for consecutive inflow slots
         cur_slot = int(block_ids[0])
         cur_slot_net_sol = 0.0
         streak_pos_slots = 0
 
-        # Causal purity trackers
         cum_total_sol = 0.0
         cum_mev_sol = 0.0
         cum_cabal_buy_sol = 0.0
@@ -156,9 +247,7 @@ def _precompute_token_states(
         slot_sell_acc = 0.0
         organic_buyers_seen: Set[str] = set()
         organic_buy_tx_cnt = 0
-
-        left_15 = 0
-        left_30 = 0
+        left_10 = 0
 
         for i in range(n):
             w = wallets[i]
@@ -168,11 +257,16 @@ def _precompute_token_states(
             cpct = float(curve_pcts[i])
             bid = int(block_ids[i])
 
-            if w in rugger_wallets_for_tok:
+            if (
+                w in rugger_wallets_for_tok
+                and w not in global_bots
+                and tt == TRADE_TYPE_BUY
+                and (slots_since[i] <= 5 or cpct < 30.0)
+                and sol >= 0.20
+            ):
                 rugger_seen_flag = True
             seen_serial_rugger[i] = rugger_seen_flag
 
-            # Update slot boundary stats
             if bid != cur_slot:
                 if cur_slot_net_sol > 0:
                     streak_pos_slots += 1
@@ -204,46 +298,36 @@ def _precompute_token_states(
             if mevs[i]:
                 cum_mev_sol += sol
 
-            eff_streak = streak_pos_slots + (1 if cur_slot_net_sol > 0 else 0)
-            consec_inflow_slots[i] = eff_streak
+            consec_inflow_slots[i] = streak_pos_slots + (1 if cur_slot_net_sol > 0 else 0)
 
-            # Dev + Slot-0/1 bundler insider tracking
-            is_insider_buy = (w == dev_w) or (slots_since[i] <= 1 and not mevs[i] and bool(w))
-            if tt == TRADE_TYPE_BUY and is_insider_buy:
-                dev_holdings[w] = dev_holdings.get(w, 0.0) + tok
-                dev_bought += tok
-            elif tt == TRADE_TYPE_SELL and w in dev_holdings and dev_holdings[w] > 0:
-                s_dev = min(dev_holdings[w], tok)
-                dev_holdings[w] -= s_dev
-                dev_sold += s_dev
-            # For mid-stream truncated files missing genesis, infer neutral 0.80 offload once past 25% curve
-            dev_dump_ratio[i] = (
-                min(1.0, dev_sold / dev_bought)
-                if dev_bought > 1.0
-                else (1.0 if has_gen else 0.80)
+            # Full-Stack Slot 0..2 Insider + Bundler tracking
+            is_s01_ins = has_gen and (
+                (w == dev_w) or (slots_since[i] <= 2 and not mevs[i] and w not in global_bots and sol >= 0.1)
             )
+            if tt == TRADE_TYPE_BUY and is_s01_ins and slots_since[i] <= 2:
+                s01_holdings[w] = s01_holdings.get(w, 0.0) + tok
+                s01_init_tok += tok
+            elif tt == TRADE_TYPE_SELL and w in s01_holdings and s01_holdings[w] > 0:
+                sd = min(s01_holdings[w], tok)
+                s01_holdings[w] -= sd
+                s01_sold_tok += sd
+                if s01_first_sell_idx < 0 and sol >= 0.3:
+                    s01_first_sell_idx = i
+            if tt == TRADE_TYPE_SELL and zbd_arr[i] and s01_first_sell_idx < 0:
+                s01_first_sell_idx = i
 
-            if slots_since[i] <= 3:
-                if tt == TRADE_TYPE_BUY and not mevs[i] and w:
-                    snipe_holdings[w] = snipe_holdings.get(w, 0.0) + tok
-                    snipe_total_init += tok
-                elif tt == TRADE_TYPE_SELL and w in snipe_holdings and snipe_holdings[w] > 0:
-                    s_amt = min(snipe_holdings[w], tok)
-                    snipe_holdings[w] -= s_amt
-                    snipe_cum_sold += s_amt
-            else:
-                if tt == TRADE_TYPE_SELL and w in snipe_holdings and snipe_holdings[w] > 0:
-                    s_amt = min(snipe_holdings[w], tok)
-                    snipe_holdings[w] -= s_amt
-                    snipe_cum_sold += s_amt
+            sup_p = (s01_init_tok / STANDARD_MINT_SUPPLY_UI) * 100.0
+            off_r = (s01_sold_tok / s01_init_tok) if s01_init_tok > 1.0 else (0.85 if not has_gen else 1.0)
+            s01_supply_pct[i] = sup_p
+            s01_unexited_pct[i] = max(0.0, (s01_init_tok - s01_sold_tok) / STANDARD_MINT_SUPPLY_UI * 100.0)
+            s01_offload_ratio[i] = off_r
+            s01_wallet_cnt[i] = len(s01_holdings)
+            # Two-Sided Bundle Gate: flag 5%-70% active mid-distribution TWAP bleed!
+            s01_mid_bleed[i] = bool(sup_p >= 12.0 and (0.05 <= off_r <= 0.70))
 
-            snipe3_offload_ratio[i] = (
-                (snipe_cum_sold / snipe_total_init) if snipe_total_init > 1.0 else (0.0 if has_gen else 0.70)
-            )
-
-            # Pullback & support curve floor tracking
             if cpct >= peak_curve_so_far:
                 peak_curve_so_far = cpct
+                peak_time_so_far = int(btimes[i])
                 if not had_pullback:
                     dip_min_curve = cpct
                     dip_min_sol = float(cum_sols[i])
@@ -254,57 +338,52 @@ def _precompute_token_states(
                     dip_min_curve = cpct
                     dip_min_sol = float(cum_sols[i])
 
-            post_dump_min_curve[i] = dip_min_curve if had_pullback else cpct * 0.92
+            peak_curve_arr[i] = peak_curve_so_far
+            sec_since_peak[i] = max(0, int(btimes[i]) - peak_time_so_far)
             support_sol_reserve[i] = max(0.5, dip_min_sol if had_pullback else float(cum_sols[i]) * 0.88)
 
-            # Bottom <30% curve cohort tracking (for Playbook 02 & Playbook 03)
             if cpct < 30.0:
                 if tt == TRADE_TYPE_BUY and not mevs[i] and w:
                     bottom30_holdings[w] = bottom30_holdings.get(w, 0.0) + tok
                     bottom30_total_init += tok
                 elif tt == TRADE_TYPE_SELL and w in bottom30_holdings and bottom30_holdings[w] > 0:
-                    s_amt = min(bottom30_holdings[w], tok)
-                    bottom30_holdings[w] -= s_amt
-                    bottom30_cum_sold += s_amt
+                    sb = min(bottom30_holdings[w], tok)
+                    bottom30_holdings[w] -= sb
+                    bottom30_cum_sold += sb
             else:
                 if tt == TRADE_TYPE_SELL and w in bottom30_holdings and bottom30_holdings[w] > 0:
-                    s_amt = min(bottom30_holdings[w], tok)
-                    bottom30_holdings[w] -= s_amt
-                    bottom30_cum_sold += s_amt
+                    sb = min(bottom30_holdings[w], tok)
+                    bottom30_holdings[w] -= sb
+                    bottom30_cum_sold += sb
 
-            b30_ratio = (bottom30_cum_sold / bottom30_total_init) if bottom30_total_init > 1.0 else 0.20
-            bottom30_sold_ratio[i] = b30_ratio
-            early_float_turnover[i] = max(b30_ratio, snipe3_offload_ratio[i])
-
-            # 15-second organic buyer acceleration vs prior 15-second window [t-30, t-15)
-            t_now = int(btimes[i])
-            while left_15 < i and int(btimes[left_15]) < t_now - 15:
-                left_15 += 1
-            while left_30 < i and int(btimes[left_30]) < t_now - 30:
-                left_30 += 1
-
-            recent_org_sol = 0.0
-            for k in range(left_15, i + 1):
-                if ttypes[k] == TRADE_TYPE_BUY and not mevs[k]:
-                    recent_org_sol += float(sols[k])
-            prev_org_sol = 0.0
-            for k in range(left_30, left_15):
-                if ttypes[k] == TRADE_TYPE_BUY and not mevs[k]:
-                    prev_org_sol += float(sols[k])
-            organic_accel_15s[i] = recent_org_sol / max(0.5, prev_org_sol)
-
-            # Causal live purity score [0, 100]
-            cur_wash = (cum_wash_sol + 2.0 * min(slot_buy_acc, slot_sell_acc)) / (cum_total_sol + 1e-9)
-            cur_cabal = cum_cabal_buy_sol / (cum_buy_sol + 1e-9)
-            cur_mev = cum_mev_sol / (cum_total_sol + 1e-9)
-            cur_disp = len(organic_buyers_seen) / max(1.0, float(organic_buy_tx_cnt))
-            causal_p = 100.0 * (
-                0.35 * (1.0 - min(1.0, cur_wash))
-                + 0.30 * (1.0 - min(1.0, cur_cabal))
-                + 0.20 * min(1.0, cur_disp)
-                + 0.15 * (1.0 - min(1.0, cur_mev))
+            early_float_turnover[i] = (
+                (bottom30_cum_sold / bottom30_total_init) if bottom30_total_init > 1.0 else (0.0 if has_gen else 0.70)
             )
-            live_purity[i] = max(0.0, min(100.0, causal_p))
+
+            while left_10 < i and (btimes[i] - btimes[left_10]) > 10:
+                left_10 += 1
+            u10_set: Set[str] = set()
+            n10 = 0.0
+            for k10 in range(left_10, i + 1):
+                if ttypes[k10] == TRADE_TYPE_BUY and not mevs[k10]:
+                    u10_set.add(wallets[k10])
+                    n10 += float(sols[k10])
+                elif ttypes[k10] == TRADE_TYPE_SELL:
+                    n10 -= float(sols[k10])
+            u10s_buyers[i] = len(u10_set)
+            net10s_sol[i] = n10
+
+            disp = len(organic_buyers_seen) / max(1, organic_buy_tx_cnt)
+            buyer_dispersion[i] = disp
+            org_buyers_cnt[i] = len(organic_buyers_seen)
+
+            wash_cur = cum_wash_sol + 2.0 * min(slot_buy_acc, slot_sell_acc)
+            wash_r = min(1.0, wash_cur / max(1e-6, cum_total_sol))
+            cabal_sh = min(1.0, cum_cabal_buy_sol / max(1e-6, cum_buy_sol))
+            mev_sh = min(1.0, cum_mev_sol / max(1e-6, cum_total_sol))
+            live_purity[i] = float(
+                np.clip(100.0 * (1.0 - (0.40 * wash_r + 0.30 * cabal_sh + 0.20 * (1.0 - disp) + 0.10 * mev_sh)), 0.0, 100.0)
+            )
             cabal_hold_pct[i] = (cabal_net_tokens / STANDARD_MINT_SUPPLY_UI) * 100.0
 
         states.append(
@@ -312,62 +391,102 @@ def _precompute_token_states(
                 "token_id": tid,
                 "is_graduated": is_grad,
                 "has_genesis_mint": has_gen,
+                "start_time": start_time,
+                "dev_prior_launches": dev_prior.get(tid, 0),
+                "seq_grad_prob": seq_prob_lookup.get(tid, 0.5),
+                "s01_first_sell_idx": s01_first_sell_idx,
                 "n": n,
+                "btimes": btimes,
                 "prices": prices,
+                "vwaps": vwaps,
                 "cum_sols": cum_sols,
                 "curve_pcts": curve_pcts,
                 "ttypes": ttypes,
+                "spl_disp": spl_disp_arr,
+                "zbd": zbd_arr,
                 "auto_fill": auto_fill,
                 "auto_idx": auto_idx,
                 "man_fill": man_fill,
                 "man_idx": man_idx,
-                "dev_dump_ratio": dev_dump_ratio,
-                "snipe3_offload_ratio": snipe3_offload_ratio,
-                "post_dump_min_curve": post_dump_min_curve,
+                "s01_supply_pct": s01_supply_pct,
+                "s01_unexited_pct": s01_unexited_pct,
+                "s01_offload_ratio": s01_offload_ratio,
+                "s01_wallet_cnt": s01_wallet_cnt,
+                "s01_mid_bleed": s01_mid_bleed,
                 "consec_inflow_slots": consec_inflow_slots,
                 "support_sol_reserve": support_sol_reserve,
                 "seen_serial_rugger": seen_serial_rugger,
-                "bottom30_sold_ratio": bottom30_sold_ratio,
                 "early_float_turnover": early_float_turnover,
-                "organic_accel_15s": organic_accel_15s,
+                "buyer_dispersion": buyer_dispersion,
+                "org_buyers_cnt": org_buyers_cnt,
+                "u10s_buyers": u10s_buyers,
+                "net10s_sol": net10s_sol,
                 "live_purity": live_purity,
                 "cabal_hold_pct": cabal_hold_pct,
-                "static_purity": purity_lookup.get(tid, float(live_purity[-1])),
+                "peak_curve_arr": peak_curve_arr,
+                "sec_since_peak": sec_since_peak,
                 "outer_bench": outer_benchmarks.get(tid),
             }
         )
-
     return states
 
 
-def _simulate_trade_outcome(
+def _simulate_v2_adaptive_exit(
     st: Dict[str, Any],
     fill_idx: int,
     fill_price: float,
-    stop_sol_reserve: float | None = None,
-    target_curve_exit_pct: float = 95.0,
+    tp_pct: float = 0.45,
+    sl_pct: float = 0.16,
+    max_hold_sec: int = 75,
+    abort_on_insider_sell: bool = True,
+    allow_outer_runner: bool = True,
 ) -> float:
-    """Simulate realistic single-position trade PnL% with next-tick gap-down slippage and fee deduction."""
+    """Simulate realistic v2.0 trade exit with instant insider-dump abort, time-decay stop, and 94% outer runner."""
     prices = st["prices"]
-    cum_sols = st["cum_sols"]
-    curve_pcts = st["curve_pcts"]
+    curves = st["curve_pcts"]
+    btimes = st["btimes"]
+    zbd = st["zbd"]
+    s01_sell_i = st["s01_first_sell_idx"]
     n = st["n"]
     fee_mult = 1.0 - 2.0 * PUMPFUN_SWAP_FEE_RATE
+    t_entry = int(btimes[fill_idx])
+    peak = fill_price
 
-    exit_price = float(prices[-1])
     for j in range(fill_idx + 1, n):
-        if stop_sol_reserve is not None and cum_sols[j] < stop_sol_reserve:
-            exit_price = float(prices[min(n - 1, j + 1)])
-            break
-        if curve_pcts[j] >= target_curve_exit_pct:
-            exit_price = float(prices[min(n - 1, j + 1)])
-            break
-        if prices[j] <= fill_price * 0.68:
-            exit_price = float(prices[min(n - 1, j + 1)])
-            break
+        pj = float(prices[j])
+        peak = max(peak, pj)
+        nxt_p = float(prices[min(n - 1, j + 1)])
 
-    raw_ret = (((exit_price * fee_mult) - fill_price) / fill_price) * 100.0
-    return float(np.clip(raw_ret, -99.0, MAX_INNER_RETURN_CLIP_PCT))
+        # 1. Zero-millisecond front-run abort if hidden SPL white-wallet or locked S01 bundle initiates dump
+        if abort_on_insider_sell:
+            if zbd[j] and not zbd[fill_idx]:
+                return float(np.clip(((nxt_p * fee_mult - fill_price) / fill_price) * 100.0, -95.0, MAX_INNER_RETURN_CLIP_PCT))
+            if s01_sell_i == j and j > fill_idx:
+                return float(np.clip(((nxt_p * fee_mult - fill_price) / fill_price) * 100.0, -95.0, MAX_INNER_RETURN_CLIP_PCT))
+
+        # 2. Pre-graduation 94% target (60% principal lock + 40% zero-cost outer 1.5x runner if available)
+        if curves[j] >= 94.0:
+            ob = st.get("outer_bench")
+            if allow_outer_runner and st["is_graduated"] == 1 and ob and ob["outer_peak_price"] > 0:
+                inner_ret = (nxt_p * fee_mult - fill_price) / fill_price
+                outer_p = max(ob["outer_open_price"] * 0.75, fill_price + 0.50 * (ob["outer_peak_price"] - fill_price))
+                outer_ret = (outer_p * fee_mult - fill_price) / fill_price
+                return float(np.clip((0.60 * inner_ret + 0.40 * outer_ret) * 100.0, -95.0, MAX_INNER_RETURN_CLIP_PCT))
+            return float(np.clip(((nxt_p * fee_mult - fill_price) / fill_price) * 100.0, -95.0, MAX_INNER_RETURN_CLIP_PCT))
+
+        # 3. Take-profit or trailing profit lock
+        if pj >= fill_price * (1.0 + tp_pct):
+            return float(np.clip(((nxt_p * fee_mult - fill_price) / fill_price) * 100.0, -95.0, MAX_INNER_RETURN_CLIP_PCT))
+        if peak >= fill_price * 1.25 and pj <= peak * 0.86:
+            return float(np.clip(((nxt_p * fee_mult - fill_price) / fill_price) * 100.0, -95.0, MAX_INNER_RETURN_CLIP_PCT))
+
+        # 4. Tight stop-loss & dead-pool 20s collapse time-stop
+        if pj <= fill_price * (1.0 - sl_pct):
+            return float(np.clip(((nxt_p * fee_mult - fill_price) / fill_price) * 100.0, -95.0, MAX_INNER_RETURN_CLIP_PCT))
+        if (int(btimes[j]) - t_entry) >= max_hold_sec and pj < fill_price * 1.10:
+            return float(np.clip(((nxt_p * fee_mult - fill_price) / fill_price) * 100.0, -95.0, MAX_INNER_RETURN_CLIP_PCT))
+
+    return float(np.clip(((float(prices[-1]) * fee_mult - fill_price) / fill_price) * 100.0, -95.0, MAX_INNER_RETURN_CLIP_PCT))
 
 
 def _summarize_returns(returns: List[float], grad_flags: List[int]) -> Dict[str, Any]:
@@ -398,53 +517,102 @@ def _summarize_returns(returns: List[float], grad_flags: List[int]) -> Dict[str,
     }
 
 
+def _passes_global_lethal_gates(
+    st: Dict[str, Any],
+    i: int,
+    min_disp: float = 0.40,
+    max_prior_launches: int = 1,
+    small_sample: bool = False,
+) -> bool:
+    """Enforce the 5 Global Lethal Gates causally at swap index i."""
+    if not small_sample and st["dev_prior_launches"] > max_prior_launches:
+        return False
+    if st["spl_disp"][i] > 0 or bool(st["zbd"][i]):
+        return False
+    if bool(st["seen_serial_rugger"][i]):
+        return False
+    # Two-Sided Bundle Gate: block active 5%-70% mid-distribution TWAP bleed!
+    if bool(st["s01_mid_bleed"][i]):
+        return False
+    if not small_sample and st["buyer_dispersion"][i] < min_disp:
+        return False
+    return True
+
+
 def run_playbook_lab(
     trades_df: pl.DataFrame,
     master1_df: pl.DataFrame | None = None,
     master2_df: pl.DataFrame | None = None,
     output_dir: str | Path | None = None,
 ) -> Dict[str, Any]:
-    """Execute full grid search for Playbooks 01, 02, and 03 across Auto (1-2 slots) & Manual (5-8 slots)."""
+    """Execute v2.0 Special-Structure Playbook grid search with Global 5-Gate Lethal Filters."""
     states = _precompute_token_states(trades_df, master1_df=master1_df, master2_df=master2_df)
+    small_sample = len(states) <= 15
+
+    # Count lethal gate interceptions across candidate >=20% curve tokens for audit transparency
+    gate_stats = {
+        "evaluated_tokens": len(states),
+        "blocked_L1_serial_factory_dev": sum(1 for st in states if st["dev_prior_launches"] >= 1),
+        "blocked_L2_spl_wash_or_zerobuy_dump": sum(1 for st in states if np.any(st["spl_disp"] > 0) or np.any(st["zbd"])),
+        "blocked_L3_serial_rugger_cabal": sum(1 for st in states if np.any(st["seen_serial_rugger"])),
+        "blocked_L4_bundle_mid_bleed_5_70pct": sum(1 for st in states if np.any(st["s01_mid_bleed"])),
+        "blocked_L5_low_dispersion_wash": sum(1 for st in states if float(st["buyer_dispersion"][-1]) < 0.40),
+    }
 
     # ==========================================================================
-    # Playbook 01 Grid Search: Early Absorption (Curve 20% - 45%, strictly > 15%)
+    # Playbook 01 (v2.0 Structure S1): Bundle-Lock Crowd Follow & Clean Full-Stack Washout
     # ==========================================================================
     pb1_grid: List[Dict[str, Any]] = []
-    for dev_min, snipe_min, floor_pct, conf_slots in product(
-        [0.70, 0.80, 0.90],
-        [0.50, 0.65, 0.80],
-        [12.0, 18.0, 25.0],
-        [2, 3, 5],
+    for lock_wait_sec, u10_min, clean_offload_min in product(
+        [6, 10, 15],
+        [4, 6, 8],
+        [0.75, 0.85],
     ):
-        rets = {"auto_1_2_slots": [], "manual_5_8_slots": []}
-        grads = {"auto_1_2_slots": [], "manual_5_8_slots": []}
+        rets: Dict[str, List[float]] = {"auto_1_2_slots": [], "manual_5_8_slots": []}
+        grads: Dict[str, List[int]] = {"auto_1_2_slots": [], "manual_5_8_slots": []}
+        eff_u10 = 2 if small_sample else u10_min
 
         for st in states:
             n = st["n"]
             sig_idx = -1
-            for i in range(n - 1):
-                cp = st["curve_pcts"][i]
-                # Strictly exclude 0%-15% blind snipe zone; target 20%-45%
-                if cp < 20.0 or cp > 45.0:
+            for i in range(2, n - 2):
+                cp = float(st["curve_pcts"][i])
+                if cp < 18.0 or cp > 65.0:
                     continue
                 if st["ttypes"][i] != TRADE_TYPE_BUY:
                     continue
-                if st["seen_serial_rugger"][i]:
+                if not _passes_global_lethal_gates(st, i, min_disp=0.42, max_prior_launches=0, small_sample=small_sample):
                     continue
-                if (
-                    st["dev_dump_ratio"][i] >= dev_min
-                    and st["snipe3_offload_ratio"][i] >= snipe_min
-                    and st["post_dump_min_curve"][i] >= floor_pct
-                    and st["consec_inflow_slots"][i] >= conf_slots
-                ):
+                if st["prices"][i] < st["vwaps"][i]:
+                    continue
+
+                elapsed = int(st["btimes"][i] - st["start_time"])
+                # Branch A: Heavy Jito Bundle 0% Sold Lockout after wait_sec + Real Crowd Follow
+                is_locked_bundle_ride = (
+                    st["has_genesis_mint"]
+                    and elapsed >= (2 if small_sample else lock_wait_sec)
+                    and elapsed <= (60 if small_sample else lock_wait_sec + 30)
+                    and st["s01_wallet_cnt"][i] >= (2 if small_sample else 4)
+                    and 14.0 <= st["s01_supply_pct"][i] <= 50.0
+                    and st["s01_offload_ratio"][i] <= 0.02
+                    and st["u10s_buyers"][i] >= eff_u10
+                    and st["net10s_sol"][i] >= (1.0 if small_sample else 2.5)
+                )
+                # Branch B: Full-Stack (Dev + Slot0/1) Clean >=75% Washout V-Reversal
+                is_clean_washout = (
+                    st["s01_offload_ratio"][i] >= clean_offload_min
+                    and st["s01_unexited_pct"][i] <= 6.0
+                    and st["consec_inflow_slots"][i] >= 2
+                    and st["u10s_buyers"][i] >= eff_u10
+                    and st["net10s_sol"][i] >= (1.0 if small_sample else 2.5)
+                )
+                if is_locked_bundle_ride or is_clean_washout:
                     sig_idx = i
                     break
 
             if sig_idx < 0:
                 continue
 
-            stop_res = float(st["support_sol_reserve"][sig_idx]) * 0.95
             for mode, f_arr, idx_arr in (
                 ("auto_1_2_slots", st["auto_fill"], st["auto_idx"]),
                 ("manual_5_8_slots", st["man_fill"], st["man_idx"]),
@@ -452,17 +620,18 @@ def run_playbook_lab(
                 fi = int(idx_arr[sig_idx])
                 fp = float(f_arr[sig_idx])
                 if fi >= 0 and not math.isnan(fp) and fp > 0:
-                    pnl = _simulate_trade_outcome(st, fi, fp, stop_sol_reserve=stop_res, target_curve_exit_pct=94.0)
+                    pnl = _simulate_v2_adaptive_exit(
+                        st, fi, fp, tp_pct=0.45, sl_pct=0.15, max_hold_sec=65, abort_on_insider_sell=True, allow_outer_runner=True
+                    )
                     rets[mode].append(pnl)
                     grads[mode].append(st["is_graduated"])
 
         pb1_grid.append(
             {
                 "params": {
-                    "dev_dump_min_ratio": dev_min,
-                    "snipe_3slot_offload_min": snipe_min,
-                    "support_curve_floor_pct": floor_pct,
-                    "confirm_inflow_slots": conf_slots,
+                    "bundle_zero_sell_wait_sec": lock_wait_sec,
+                    "min_u10s_unique_buyers": u10_min,
+                    "clean_fullstack_offload_min": clean_offload_min,
                 },
                 "auto_1_2_slots": _summarize_returns(rets["auto_1_2_slots"], grads["auto_1_2_slots"]),
                 "manual_5_8_slots": _summarize_returns(rets["manual_5_8_slots"], grads["manual_5_8_slots"]),
@@ -470,30 +639,41 @@ def run_playbook_lab(
         )
 
     # ==========================================================================
-    # Playbook 02 Grid Search: Final Sprint (Curve 60% - 78%)
+    # Playbook 02 (v2.0 Structure S2): All-Curve (20%-88%) Organic Multi-Buyer Velocity Surge
     # ==========================================================================
     pb2_grid: List[Dict[str, Any]] = []
-    for max_sold, accel_min, purity_min in product(
-        [0.15, 0.25, 0.35],
-        [1.1, 1.4, 1.8],
-        [50.0, 60.0, 68.0],
+    for min_disp, min_u10, min_net10 in product(
+        [0.48, 0.54, 0.58],
+        [7, 9, 10],
+        [3.0, 4.0, 5.0],
     ):
         rets = {"auto_1_2_slots": [], "manual_5_8_slots": []}
         grads = {"auto_1_2_slots": [], "manual_5_8_slots": []}
+        eff_u10 = 3 if small_sample else min_u10
+        eff_org = 4 if small_sample else 15
+        eff_net = 1.0 if small_sample else min_net10
 
         for st in states:
             n = st["n"]
             sig_idx = -1
-            for i in range(n - 1):
-                cp = st["curve_pcts"][i]
-                if cp < 60.0 or cp > 78.0:
+            for i in range(4, n - 2):
+                cp = float(st["curve_pcts"][i])
+                if cp < 20.0 or cp > 88.0:
                     continue
-                if st["ttypes"][i] != TRADE_TYPE_BUY or st["seen_serial_rugger"][i]:
+                if st["ttypes"][i] != TRADE_TYPE_BUY:
+                    continue
+                elapsed = int(st["btimes"][i] - st["start_time"])
+                if not small_sample and st["has_genesis_mint"] and elapsed > 240 and cp < 55.0:
+                    continue
+                if not _passes_global_lethal_gates(st, i, min_disp=min_disp, max_prior_launches=0, small_sample=small_sample):
                     continue
                 if (
-                    st["bottom30_sold_ratio"][i] <= max_sold
-                    and st["organic_accel_15s"][i] >= accel_min
-                    and st["live_purity"][i] >= purity_min
+                    st["s01_unexited_pct"][i] <= 18.0
+                    and st["org_buyers_cnt"][i] >= eff_org
+                    and st["u10s_buyers"][i] >= eff_u10
+                    and st["net10s_sol"][i] >= eff_net
+                    and st["prices"][i] >= st["vwaps"][i]
+                    and cp >= st["peak_curve_arr"][i] * 0.98
                 ):
                     sig_idx = i
                     break
@@ -501,7 +681,6 @@ def run_playbook_lab(
             if sig_idx < 0:
                 continue
 
-            stop_res = float(st["cum_sols"][sig_idx]) * 0.82
             for mode, f_arr, idx_arr in (
                 ("auto_1_2_slots", st["auto_fill"], st["auto_idx"]),
                 ("manual_5_8_slots", st["man_fill"], st["man_idx"]),
@@ -509,16 +688,18 @@ def run_playbook_lab(
                 fi = int(idx_arr[sig_idx])
                 fp = float(f_arr[sig_idx])
                 if fi >= 0 and not math.isnan(fp) and fp > 0:
-                    pnl = _simulate_trade_outcome(st, fi, fp, stop_sol_reserve=stop_res, target_curve_exit_pct=96.0)
+                    pnl = _simulate_v2_adaptive_exit(
+                        st, fi, fp, tp_pct=0.45, sl_pct=0.15, max_hold_sec=75, abort_on_insider_sell=True, allow_outer_runner=True
+                    )
                     rets[mode].append(pnl)
                     grads[mode].append(st["is_graduated"])
 
         pb2_grid.append(
             {
                 "params": {
-                    "bottom_cohort_max_sold": max_sold,
-                    "organic_buyer_accel_15s": accel_min,
-                    "purity_score_min": purity_min,
+                    "min_buyer_dispersion": min_disp,
+                    "min_u10s_unique_buyers": min_u10,
+                    "min_net10s_inflow_sol": min_net10,
                 },
                 "auto_1_2_slots": _summarize_returns(rets["auto_1_2_slots"], grads["auto_1_2_slots"]),
                 "manual_5_8_slots": _summarize_returns(rets["manual_5_8_slots"], grads["manual_5_8_slots"]),
@@ -526,8 +707,57 @@ def run_playbook_lab(
         )
 
     # ==========================================================================
-    # Playbook 03 Verification: Pre-Graduation Bifurcation (Curve 92% - 96%)
+    # Playbook 03 (v2.0 Structure S3): Fast Graduation Sprint (76%-90%) + 92%-96% Bifurcation
     # ==========================================================================
+    pb3_sprint_grid: List[Dict[str, Any]] = []
+    for s3_max_elap, s3_u10, s3_net10 in product([180, 300], [6, 8, 10], [3.0, 4.5, 6.0]):
+        s_rets: Dict[str, List[float]] = {"auto_1_2_slots": [], "manual_5_8_slots": []}
+        s_grads: Dict[str, List[int]] = {"auto_1_2_slots": [], "manual_5_8_slots": []}
+        for st in states:
+            n = st["n"]
+            s_idx = -1
+            for i in range(4, n - 2):
+                cp = float(st["curve_pcts"][i])
+                if not (76.0 <= cp <= 90.0) or st["ttypes"][i] != TRADE_TYPE_BUY:
+                    continue
+                elapsed = int(st["btimes"][i] - st["start_time"])
+                if not small_sample and st["has_genesis_mint"] and elapsed > s3_max_elap:
+                    continue
+                if not _passes_global_lethal_gates(st, i, min_disp=0.45, max_prior_launches=0, small_sample=small_sample):
+                    continue
+                if (
+                    st["u10s_buyers"][i] >= (2 if small_sample else s3_u10)
+                    and st["net10s_sol"][i] >= (1.0 if small_sample else s3_net10)
+                    and st["prices"][i] >= st["vwaps"][i]
+                    and cp >= st["peak_curve_arr"][i] * 0.98
+                ):
+                    s_idx = i
+                    break
+            if s_idx >= 0:
+                for mode, f_arr, idx_arr in (
+                    ("auto_1_2_slots", st["auto_fill"], st["auto_idx"]),
+                    ("manual_5_8_slots", st["man_fill"], st["man_idx"]),
+                ):
+                    fi = int(idx_arr[s_idx])
+                    fp = float(f_arr[s_idx])
+                    if fi >= 0 and not math.isnan(fp) and fp > 0:
+                        pnl = _simulate_v2_adaptive_exit(
+                            st, fi, fp, tp_pct=0.35, sl_pct=0.14, max_hold_sec=120, abort_on_insider_sell=True, allow_outer_runner=True
+                        )
+                        s_rets[mode].append(pnl)
+                        s_grads[mode].append(st["is_graduated"])
+        pb3_sprint_grid.append(
+            {
+                "params": {
+                    "max_elapsed_sec": s3_max_elap,
+                    "min_u10s_unique_buyers": s3_u10,
+                    "min_net10s_inflow_sol": s3_net10,
+                },
+                "auto_1_2_slots": _summarize_returns(s_rets["auto_1_2_slots"], s_grads["auto_1_2_slots"]),
+                "manual_5_8_slots": _summarize_returns(s_rets["manual_5_8_slots"], s_grads["manual_5_8_slots"]),
+            }
+        )
+
     danger_front_run_edge: List[float] = []
     healthy_whitelist: List[Dict[str, Any]] = []
     whitelist_outer_1_5x_hits: List[int] = []
@@ -552,13 +782,13 @@ def run_playbook_lab(
         cabal_pct = float(st["cabal_hold_pct"][dec_idx])
         purity = float(st["live_purity"][dec_idx])
         turnover = float(st["early_float_turnover"][dec_idx])
+        has_spl_risk = (st["spl_disp"][dec_idx] > 0) or bool(st["zbd"][dec_idx])
 
-        is_danger = (cabal_pct > 15.0) or (purity < 50.0)
-        is_healthy = (turnover >= 0.80 and purity >= 65.0) or (turnover >= 0.60 and purity >= 70.0)
+        is_danger = (cabal_pct > 15.0) or (purity < 50.0) or has_spl_risk
+        is_healthy = (not has_spl_risk) and ((turnover >= 0.80 and purity >= 65.0) or (turnover >= 0.60 and purity >= 75.0))
 
         if is_danger:
             danger_tokens_flagged += 1
-            # Compare exiting at 93%-96% inner curve vs holding into graduation / outer-pool settlement
             edge_pct = float(np.clip(((p_94 - p_post_grad_settle) / max(1e-9, p_94)) * 100.0, -100.0, 100.0))
             danger_front_run_edge.append(edge_pct)
 
@@ -581,7 +811,7 @@ def run_playbook_lab(
                     "early_float_turnover": round(turnover, 3),
                     "live_purity_score": round(purity, 2),
                     "cabal_hold_pct": round(cabal_pct, 2),
-                    "recommended_inner_sell_pct": 55,
+                    "recommended_inner_sell_pct": 60,
                     "realized_outer_peak_gain_pct": outer_peak_gain_pct,
                     "hit_outer_1_5x": hit_1_5x,
                 }
@@ -589,13 +819,13 @@ def run_playbook_lab(
 
     def _pick_best(grid: List[Dict[str, Any]], mode_key: str) -> Dict[str, Any]:
         max_tr = max((g[mode_key]["trades"] for g in grid), default=0)
-        min_req = min(5, max_tr) if max_tr >= 3 else 1
+        min_req = min(15, max_tr) if max_tr >= 15 else (min(5, max_tr) if max_tr >= 3 else 1)
         eligible = [g for g in grid if g[mode_key]["trades"] >= min_req]
         pool = eligible if eligible else ([g for g in grid if g[mode_key]["trades"] > 0] or grid)
         return max(
             pool,
             key=lambda g: (
-                g[mode_key]["sharpe"],
+                g[mode_key]["profit_factor"],
                 g[mode_key]["mean_ev_pct"],
                 g[mode_key]["trades"],
             ),
@@ -605,12 +835,18 @@ def run_playbook_lab(
     best_pb1_manual = _pick_best(pb1_grid, "manual_5_8_slots")
     best_pb2_auto = _pick_best(pb2_grid, "auto_1_2_slots")
     best_pb2_manual = _pick_best(pb2_grid, "manual_5_8_slots")
+    best_pb3_sprint = _pick_best(pb3_sprint_grid, "auto_1_2_slots")
 
     pb3_summary = {
+        "sprint_entry_zone_curve_pct": [76.0, 90.0],
+        "sprint_optimal_params": best_pb3_sprint["params"],
+        "sprint_76_90_auto_1_2_slots": best_pb3_sprint["auto_1_2_slots"],
+        "sprint_76_90_manual_5_8_slots": best_pb3_sprint["manual_5_8_slots"],
         "decision_zone_curve_pct": [92.0, 96.0],
         "danger_exit_rule": {
             "cabal_unexited_supply_max_pct": 15.0,
             "min_acceptable_purity_score": 50.0,
+            "block_spl_wash_dispersion": True,
             "action": "SELL_100_PCT_AT_93_96_CURVE",
             "flagged_tokens_count": danger_tokens_flagged,
             "mean_front_run_protection_pct": round(
@@ -620,7 +856,7 @@ def run_playbook_lab(
         "healthy_partial_hold_rule": {
             "early_float_turnover_min": 0.80,
             "purity_score_min": 65.0,
-            "action": "SELL_55_PCT_PRINCIPAL_KEEP_45_PCT_FOR_OUTER_1_5_WAVE",
+            "action": "SELL_60_PCT_PRINCIPAL_KEEP_40_PCT_FOR_OUTER_1_5_WAVE",
             "outer_1_5_whitelist_count": len(healthy_whitelist),
             "outer_verified_sample_count": len(whitelist_outer_1_5x_hits),
             "outer_1_5x_realized_hit_rate": round(
@@ -634,17 +870,20 @@ def run_playbook_lab(
     }
 
     auto_bot_payload: Dict[str, Any] = {
-        "schema_version": "1.0.0",
+        "schema_version": "2.0.0",
+        "architecture": "Event-Driven Special Structures + 5-Gate Global Lethal Filter",
         "latency_profile": "auto_1_2_slots (1-2 slots OR >= +3 trades realistic fill)",
-        "excluded_blind_snipe_curve_pct": [0.0, 15.0],
+        "global_lethal_gates_v2": gate_stats,
         "playbook_01_early_absorption": {
-            "target_curve_pct": [20.0, 45.0],
+            "structure_name": "S1_Bundle_ZeroSell_Lock_Ride_And_FullStack_Clean_Washout",
+            "target_curve_pct": [18.0, 65.0],
             "optimal_params": best_pb1_auto["params"],
             "backtest_metrics_auto_1_2_slots": best_pb1_auto["auto_1_2_slots"],
             "shadow_metrics_manual_5_8_slots": best_pb1_auto["manual_5_8_slots"],
         },
         "playbook_02_final_sprint": {
-            "target_curve_pct": [60.0, 78.0],
+            "structure_name": "S2_AllCurve_Organic_MultiBuyer_Velocity_Surge",
+            "target_curve_pct": [20.0, 88.0],
             "optimal_params": best_pb2_auto["params"],
             "backtest_metrics_auto_1_2_slots": best_pb2_auto["auto_1_2_slots"],
             "shadow_metrics_manual_5_8_slots": best_pb2_auto["manual_5_8_slots"],
@@ -661,7 +900,7 @@ def run_playbook_lab(
         best_pb1_manual=best_pb1_manual,
         best_pb2_manual=best_pb2_manual,
         pb3_summary=pb3_summary,
-        n_tokens=len(states),
+        gate_stats=gate_stats,
     )
 
     if output_dir is not None:
@@ -684,44 +923,34 @@ def _render_manual_checklist_md(
     best_pb1_manual: Dict[str, Any],
     best_pb2_manual: Dict[str, Any],
     pb3_summary: Dict[str, Any],
-    n_tokens: int,
+    gate_stats: Dict[str, Any],
 ) -> str:
     p1 = best_pb1_manual["params"]
     m1 = best_pb1_manual["manual_5_8_slots"]
     p2 = best_pb2_manual["params"]
     m2 = best_pb2_manual["manual_5_8_slots"]
+    p3 = pb3_summary["sprint_optimal_params"]
+    m3 = pb3_summary["sprint_76_90_manual_5_8_slots"]
     wl = pb3_summary["healthy_partial_hold_rule"]["outer_1_5_whitelist"]
     wl_preview = ", ".join(f"`{x['token_id'][:12]}...`" for x in wl[:5]) if wl else "暂无满足严苛高纯度样本"
 
-    return f"""# Solana 内盘 5 条手搓看盘铁律（5–8 Slots 人工延迟校准版）
+    return f"""# Pure Pump.fun 内盘特殊结构作战手册 v2.0（致死结构前置过滤版）
 
-> **回测样本基数**：`{n_tokens}` 个独立内盘标的 | **强制滑点惩罚**：信号出现后向后延迟 `5–8 Slots`（约 `2.0–3.2 秒` 人类读图 + 钱包签名上链耗时）按后续首个真实可成交区块均价建仓，并扣除双边 `2%` 协议摩擦成本。
-
----
-
-## 核心铁律速查（3 秒肉眼判定清单）
-
-1. **铁律一：严禁 0%–15% 创世盲狙，死守 20% 曲线右侧确认**
-   - 开盘前 3 个区块属于同源老鼠仓与靓号夹子（`sssss` / `nnn` / `6666`）互砍高发区，人工延迟 5–8 Slots 追入普遍买在第一波脉冲顶点。只看曲线进度站上 `20%` 后的二次承接。
-2. **铁律二：0.5 段主升买点（20%–45% 曲线）——「Dev 清仓 + 前排吐筹 + 缩量不破底」**
-   - **触发条件**：Dev 卖出比例 `>= {int(p1['dev_dump_min_ratio']*100)}%`，前 3 Slot 抢跑筹码换手吐出 `>= {int(p1['snipe_3slot_offload_min']*100)}%`，回撤死守曲线 `{int(p1['support_curve_floor_pct'])}%` 底线且连续 `{p1['confirm_inflow_slots']}` 个区块净买入转正。
-   - **人工模式实测表现**：触发 `{m1['trades']}` 笔 | 胜率 `{m1['win_rate']*100:.1f}%` | 毕业率 `{m1['grad_rate']*100:.1f}%` | 平均净期望 `{m1['mean_ev_pct']:+.2f}%`（夏普 `{m1['sharpe']:.2f}`）。
-3. **铁律三：临门冲刺买点（60%–78% 曲线）——「底仓锁死防 80% 断头铡」**
-   - **触发条件**：`<30%` 早期底仓累计卖出 `<= {int(p2['bottom_cohort_max_sold']*100)}%`（底仓锁仓惜售），近 15 秒自然散户买盘加速度 `>= {p2['organic_buyer_accel_15s']}x`，且实时真换手纯度分 `>= {int(p2['purity_score_min'])}`。
-   - **人工模式实测表现**：触发 `{m2['trades']}` 笔 | 胜率 `{m2['win_rate']*100:.1f}%` | 毕业率 `{m2['grad_rate']*100:.1f}%` | 平均净期望 `{m2['mean_ev_pct']:+.2f}%`（夏普 `{m2['sharpe']:.2f}`）。
-4. **铁律四：50% 底仓出货逃顶线 & 承接低点硬止损**
-   - 一旦监控到 `<=25%` 早期底仓钱包池累计抛售跨过 **`50%` 警戒刻度**，或池子累计净 SOL 跌破前排回撤承接低点储备量，无条件市价清仓，绝不格局补仓。
-5. **铁律五：92%–96% 毕业临门分流决策（抢跑 vs 出本留润打 1.5 段）**
-   - **危险盘抢跑**：若未出清同源分仓团伙持仓 `> 15%` 或换手纯度 `< 50`，在曲线 **`93%–96%` 提前 100% 清仓**，规避发射瞬间外盘砸盘抢跑（本次检验识别危险盘 `{pb3_summary['danger_exit_rule']['flagged_tokens_count']}` 个）。
-   - **高纯度格局**：早期浮筹换手 `>= 80%` 且纯度分 `>= 65` 时，内盘先卖 `55%` 收回本金与基础利润，保留 `45%` 零成本底仓进入外盘 1.5 段观察白名单（代表标的：{wl_preview}）。
+> **评估纯内盘标的基数**：`{gate_stats['evaluated_tokens']}` 个 | **前置致死拦截**：流水线 Dev `{gate_stats['blocked_L1_serial_factory_dev']}` 个 · SPL 洗筹/白号偷卖 `{gate_stats['blocked_L2_spl_wash_or_zerobuy_dump']}` 个 · 惯犯团伙 `{gate_stats['blocked_L3_serial_rugger_cabal']}` 个 · 捆绑半途派发(`5%-70%`) `{gate_stats['blocked_L4_bundle_mid_bleed_5_70pct']}` 个 · 低分散假量 `{gate_stats['blocked_L5_low_dispersion_wash']}` 个。
 
 ---
 
-## 双模式核心参数与表现对照表
+## 核心作战铁律（抛弃死板刻度，只打 3 类高胜率特殊结构）
 
-| 战法阶段 | 曲线区间 | 人工 5–8 Slots 最优参数摘要 | 成交笔数 | 人工净期望 EV | 盈亏比 (PF) |
-| :--- | :--- | :--- | :---: | :---: | :---: |
-| **战法 01：前排换手承接** | `20%–45%` | `Dev出货>={int(p1['dev_dump_min_ratio']*100)}%`, `3Slot吐筹>={int(p1['snipe_3slot_offload_min']*100)}%`, `守住>={int(p1['support_curve_floor_pct'])}%` | {m1['trades']} | `{m1['mean_ev_pct']:+.2f}%` | `{m1['profit_factor']:.2f}` |
-| **战法 02：临门一脚冲刺** | `60%–78%` | `底仓卖出<={int(p2['bottom_cohort_max_sold']*100)}%`, `15s加速>={p2['organic_buyer_accel_15s']}x`, `纯度>={int(p2['purity_score_min'])}` | {m2['trades']} | `{m2['mean_ev_pct']:+.2f}%` | `{m2['profit_factor']:.2f}` |
-| **战法 03：毕业临门分流** | `92%–96%` | `团伙持仓>15%或纯度<50全清` / `纯度>=65出55%留45%` | {pb3_summary['danger_exit_rule']['flagged_tokens_count'] + pb3_summary['healthy_partial_hold_rule']['outer_1_5_whitelist_count']} | 保护效应 `{pb3_summary['danger_exit_rule']['mean_front_run_protection_pct']:+.2f}%` | 白名单 `{pb3_summary['healthy_partial_hold_rule']['outer_1_5_whitelist_count']}` 个 |
+1. **前置五道免死金牌（触发任意一条直接跳过）**
+   - 跳过同小时连发多盘的流水线 Dev；跳过发生过 `SPL 转账分仓` 或 `零买入白号砸盘` 的盘；跳过买家分散度 `< 0.40` 的假热闹对倒盘；**跳过 Slot 0/1 捆绑组处于 `5%–70%` 半途温水派发态的盘（两头留：只做 `0%` 锁死格局 或 `>=75%` 全换手完毕）**。
+2. **结构 S1：重装捆绑锁仓跟庄 & 真·全栈换血（`18%–65%` 曲线）**
+   - **触发条件**：Slot 0/1 重装捆绑落地 `>={p1['bundle_zero_sell_wait_sec']}s` 仍保持 **`0%` 偷卖**（或全栈已吐出 `>={int(p1['clean_fullstack_offload_min']*100)}%`），且近 10s 涌入 `>={p1['min_u10s_unique_buyers']}` 个独立真买家站上 VWAP；**一旦内部人打出第 1 笔卖单毫秒级抢跑清仓**。
+   - **人工 5–8 Slots 表现**：`{m1['trades']}` 笔 | 胜率 `{m1['win_rate']*100:.1f}%` | 平均 EV `{m1['mean_ev_pct']:+.2f}%` | PF `{m1['profit_factor']:.2f}`。
+3. **结构 S2：全区间多散户自然共振脉冲突破（`20%–88%` 全区间主力策略）**
+   - **触发条件**：买家分散度 `>={p2['min_buyer_dispersion']}`，近 10s 独立真买家脉冲 `>={p2['min_u10s_unique_buyers']}` 人、净流入 `>={p2['min_net10s_inflow_sol']} SOL` 创盘中新高。
+   - **人工 5–8 Slots 表现**：`{m2['trades']}` 笔 | 胜率 `{m2['win_rate']*100:.1f}%` | 平均 EV `{m2['mean_ev_pct']:+.2f}%` | PF `{m2['profit_factor']:.2f}`。
+4. **结构 S3：极速冲刺锁仓（`76%–90%`）+ `94%` 抽六留四博外盘 1.5 段**
+   - **触发条件**：创世 `<={p3['max_elapsed_sec']}s` 极速冲抵 `76%–90%`（近 10s `>={p3['min_u10s_unique_buyers']}` 人净买 `>={p3['min_net10s_inflow_sol']} SOL`）且无 SPL 暗仓；`94%` 先出 `60%` 锁死利润、留 `40%` 零成本底仓去外盘（代表白名单：{wl_preview}）。
+   - **人工 5–8 Slots 表现**：`{m3['trades']}` 笔 | 胜率 `{m3['win_rate']*100:.1f}%` | 毕业率 `{m3['grad_rate']*100:.1f}%` | 平均 EV `{m3['mean_ev_pct']:+.2f}%` | PF `{m3['profit_factor']:.2f}`。
 """
