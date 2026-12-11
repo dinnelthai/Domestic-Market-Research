@@ -28,6 +28,7 @@ BSC_MAX_SINGLE_SWAP_BNB: float = 30.0            # Rejects outer AMM whale swaps
 BSC_GRAD_MIN_TOKENS_UI: float = 50_000_000.0     # ~200M UI tokens migrated on graduation (trade_type == 5)
 BSC_GRAD_MAX_TOKENS_UI: float = 400_000_000.0
 BSC_GRAD_MIN_BNB: float = 3.0                    # Filters dust LP adds (e.g. 0.008 BNB) while keeping 6.17 & 17.64 BNB
+BSC_GRAD_MAX_BNB: float = 30.0                   # Rejects 10,000+ USDT pools & 40-50 BNB direct PancakeSwap launches
 
 # Known BSC Inner-Pool Launchpad Suffixes & Contracts
 BSC_FOUR_MEME_SUFFIXES: Tuple[str, ...] = ("4444", "ffff")

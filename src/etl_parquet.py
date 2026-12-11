@@ -18,6 +18,7 @@ from src.config import (
     BSC_EXCLUDED_BLUECHIP_TOKENS,
     BSC_FLAP_SMALL_GRAD_BNB,
     BSC_FOUR_LARGE_GRAD_BNB,
+    BSC_GRAD_MAX_BNB,
     BSC_GRAD_MAX_TOKENS_UI,
     BSC_GRAD_MIN_BNB,
     BSC_GRAD_MIN_TOKENS_UI,
@@ -337,7 +338,7 @@ def _reconstruct_token_events(
             is_bsc_tt5_grad = (
                 tt == TRADE_TYPE_ADD_LIQ
                 and BSC_GRAD_MIN_TOKENS_UI <= r["token_amount"] <= BSC_GRAD_MAX_TOKENS_UI
-                and r["sol_amount"] >= BSC_GRAD_MIN_BNB
+                and BSC_GRAD_MIN_BNB <= r["sol_amount"] <= BSC_GRAD_MAX_BNB
             )
             is_bsc_lp_transfer_grad = (
                 tt == TRADE_TYPE_GRAD_OR_TRANSFER
@@ -406,7 +407,7 @@ def _reconstruct_token_events(
                         (
                             tt == TRADE_TYPE_ADD_LIQ
                             and BSC_GRAD_MIN_TOKENS_UI <= tok <= BSC_GRAD_MAX_TOKENS_UI
-                            and sol >= BSC_GRAD_MIN_BNB
+                            and BSC_GRAD_MIN_BNB <= sol <= BSC_GRAD_MAX_BNB
                         )
                         or (
                             tt == TRADE_TYPE_GRAD_OR_TRANSFER
@@ -765,6 +766,7 @@ def _reconstruct_bucket_worker(
         mint_receivers: set[str] = set()
         callers_seen: set[str] = set()
         has_bsc_tt5_grad = False
+        first_tt5_block: int | None = None
 
         # Sort records earliest-first for deterministic genesis mint & dev attribution
         recs_chrono = sorted(recs, key=lambda x: (x["block_id"], x["seq_order"]))
@@ -772,8 +774,13 @@ def _reconstruct_bucket_worker(
             if r["caller"]:
                 callers_seen.add(r["caller"])
             if is_bsc and r["trade_type"] == TRADE_TYPE_ADD_LIQ:
-                if BSC_GRAD_MIN_TOKENS_UI <= r["token_amount"] <= BSC_GRAD_MAX_TOKENS_UI and r["sol_amount"] >= BSC_GRAD_MIN_BNB:
+                if (
+                    BSC_GRAD_MIN_TOKENS_UI <= r["token_amount"] <= BSC_GRAD_MAX_TOKENS_UI
+                    and BSC_GRAD_MIN_BNB <= r["sol_amount"] <= BSC_GRAD_MAX_BNB
+                ):
                     has_bsc_tt5_grad = True
+                    if first_tt5_block is None:
+                        first_tt5_block = r["block_id"]
             is_canon_mint = (
                 r["trade_type"] == TRADE_TYPE_MINT
                 and ((not is_bsc) or r["token_amount"] >= 100_000_000.0)
@@ -822,6 +829,14 @@ def _reconstruct_bucket_worker(
         if sorted_swaps:
             first_p = sorted_swaps[0]["sol_amount"] / (sorted_swaps[0]["token_amount"] / 1_000_000.0)
             if not (cfg.inner_min_price_coin_per_m <= first_p <= cfg.inner_max_price_coin_per_m):
+                continue
+            # Reject non-launchpad direct PancakeSwap LP launches (0 bonding-curve swaps before TT5 LP add)
+            if (
+                is_bsc
+                and launchpad == "other_bsc_launchpad"
+                and first_tt5_block is not None
+                and sorted_swaps[0]["block_id"] >= first_tt5_block
+            ):
                 continue
 
         out_rows.extend(
