@@ -12,7 +12,7 @@ os.environ.setdefault("NX_CUGRAPH_AUTOCONFIG", "True")
 import networkx as nx
 import polars as pl
 
-from src.config import TRADE_TYPE_BUY, TRADE_TYPE_SELL
+from src.config import TRADE_TYPE_BUY, TRADE_TYPE_SELL, get_chain_config
 
 MASTER1_SCHEMA: Dict[str, pl.DataType] = {
     "wallet": pl.Utf8,
@@ -36,8 +36,10 @@ def build_master1_cabal_tags(
     min_co_tokens: int = 2,
     max_bucket_wallets: int = 80,
     louvain_resolution: float = 1.0,
+    chain: str = "sol",
 ) -> pl.DataFrame:
     """Discover Sybil / Cabal wallet clusters via exact (token_id, block_id, trade_type, gas_lamports) matches."""
+    cfg = get_chain_config(chain)
     if trades_df.height == 0:
         empty_df = pl.DataFrame(schema=MASTER1_SCHEMA)
         if output_path is not None:
@@ -59,7 +61,7 @@ def build_master1_cabal_tags(
             pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
             & (~pl.col("is_mev_bot"))
             & (~pl.col("is_default_gas"))
-            & (pl.col("gas_lamports") > 5000)
+            & (pl.col("gas_lamports") >= cfg.min_gas_for_cabal)
             & (pl.col("trader_wallet").is_not_null())
             & (pl.col("trader_wallet") != "")
             & (pl.col("trader_wallet") != "0x0")
@@ -205,7 +207,7 @@ def build_master1_cabal_tags(
         ]
     ).with_columns(
         [
-            (pl.col("buy_sol") / (pl.col("sell_sol") + 0.05)).alias("token_bs_ratio"),
+            (pl.col("buy_sol") / (pl.col("sell_sol") + (0.01 if cfg.chain == "bsc" else 0.05))).alias("token_bs_ratio"),
             (pl.col("sell_tok") / (pl.col("buy_tok") + 1.0)).clip(0.0, 1.5).alias("token_offload_ratio"),
         ]
     )

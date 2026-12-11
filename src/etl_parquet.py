@@ -15,6 +15,16 @@ import orjson
 import polars as pl
 
 from src.config import (
+    BSC_EXCLUDED_BLUECHIP_TOKENS,
+    BSC_FLAP_SMALL_GRAD_BNB,
+    BSC_FOUR_LARGE_GRAD_BNB,
+    BSC_GRAD_MAX_TOKENS_UI,
+    BSC_GRAD_MIN_BNB,
+    BSC_GRAD_MIN_TOKENS_UI,
+    BSC_GRADUATION_BNB_BENCHMARK,
+    BSC_KNOWN_LAUNCHPAD_CONTRACTS,
+    BSC_VIRTUAL_BNB_INIT,
+    BSC_ZERO_AND_DEAD_ADDRESSES,
     GRADUATION_SOL_BENCHMARK,
     KNOWN_MIGRATION_AUTHORITIES,
     KNOWN_NON_MIGRATION_RECEIVERS,
@@ -31,19 +41,25 @@ from src.config import (
     PUMPFUN_SWAP_FEE_RATE,
     PUMPFUN_VIRTUAL_SOL_INIT,
     PUMPFUN_VIRTUAL_TOKENS_INIT_M,
+    TRADE_TYPE_ADD_LIQ,
     TRADE_TYPE_BUY,
     TRADE_TYPE_GRAD_OR_TRANSFER,
     TRADE_TYPE_MINT,
     TRADE_TYPE_SELL,
     TOKEN_DECIMALS_FACTOR,
     assert_no_leakage_columns,
+    classify_bsc_launchpad,
+    get_chain_config,
     is_default_or_preset_gas,
     is_vanity_mev_wallet,
 )
 
 
+_MAX_INT64_GAS = 9_000_000_000_000_000_000
+
+
 def _parse_int_clean(val: Any, default: int = 0) -> int:
-    """Strip thousand-separator commas and parse integer safely."""
+    """Strip thousand-separator commas and parse integer safely without float precision loss."""
     if val is None:
         return default
     if isinstance(val, int):
@@ -54,9 +70,18 @@ def _parse_int_clean(val: Any, default: int = 0) -> int:
     if not s or s.lower() == "none" or s.lower() == "null":
         return default
     try:
-        return int(float(s))
+        return int(s)
     except ValueError:
-        return default
+        try:
+            return int(float(s))
+        except ValueError:
+            return default
+
+
+def _clamp_gas_int64(val: int) -> int:
+    if val <= 0:
+        return 0
+    return val if val <= _MAX_INT64_GAS else _MAX_INT64_GAS
 
 
 def _sanitize_token_fallback(file_path: Path) -> str:
@@ -112,15 +137,17 @@ def _is_multi_token_json(path: Path) -> bool:
     return b'"token_address"' in head
 
 
-def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
+def parse_single_token_json(file_path: str | Path, chain: str = "sol") -> List[Dict[str, Any]]:
     """Parse, clean, sort, and reconstruct bonding-curve state for a single raw JSON file.
 
     Strictly enforces Section 2 anti-leakage rules:
       - `launch_time` is renamed to `grad_time_label` (audit only, never used as feature/filter).
       - Sequence is restored via `(is_mint_first ASC, block_id ASC, seq_order ASC)`.
       - `start_time` is strictly `min(block_time)`.
-      - `is_graduated` is determined strictly from on-chain `trade_type == 3` liquidity migration.
+      - `is_graduated` is determined strictly from on-chain liquidity migration (`trade_type==3` SOL / `trade_type==5` BSC).
     """
+    cfg = get_chain_config(chain)
+    is_bsc = cfg.chain == "bsc"
     path = Path(file_path)
     raw_bytes = path.read_bytes()
     records = orjson.loads(raw_bytes)
@@ -134,6 +161,8 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
     token_id = ""
     minted_supply_ui = 0.0
     has_genesis_mint = False
+    mint_receivers: set[str] = set()
+    callers_seen: set[str] = set()
 
     for file_idx, row in enumerate(records):
         trade_type = _parse_int_clean(row.get("trade_type"), default=0)
@@ -142,27 +171,45 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
         # Rename launch_time -> grad_time_label immediately; drop launch_time forever
         grad_time_label = _parse_int_clean(row.get("launch_time"), default=0)
 
-        amount_coin_lamports = _parse_int_clean(row.get("amount_coin"), default=0)
+        amount_coin_raw = _parse_int_clean(row.get("amount_coin"), default=0)
         amount_token_raw = _parse_int_clean(row.get("amount_token"), default=0)
-        gas_lamports = _parse_int_clean(row.get("gas"), default=0)
+        gas_val = _clamp_gas_int64(_parse_int_clean(row.get("gas"), default=0))
 
-        sol_amount = float(amount_coin_lamports) / LAMPORTS_PER_SOL
-        token_amount = float(amount_token_raw) / TOKEN_DECIMALS_FACTOR
+        sol_amount = float(amount_coin_raw) / cfg.coin_decimals_factor
+        token_amount = float(amount_token_raw) / cfg.token_decimals_factor
 
         caller = str(row.get("caller") or "").strip()
         receiver = str(row.get("receiver") or "").strip()
         ori_sender = str(row.get("ori_sender") or "").strip()
+        explicit_ta = str(row.get("token_address") or "").strip()
+        if is_bsc:
+            caller = caller.lower()
+            receiver = receiver.lower()
+            ori_sender = ori_sender.lower()
+            explicit_ta = explicit_ta.lower()
+
+        if explicit_ta and not token_id:
+            token_id = explicit_ta
+        if caller:
+            callers_seen.add(caller)
 
         # Reverse row index inside file (since raw exports are reverse-chronological)
         seq_order = n_rows - 1 - file_idx
 
-        if trade_type == TRADE_TYPE_MINT and not has_genesis_mint:
-            has_genesis_mint = True
-            if ori_sender and ori_sender != "0x0":
-                dev_wallet = ori_sender
-            if receiver and receiver != "0x0":
-                token_id = receiver
-            minted_supply_ui = max(minted_supply_ui, token_amount)
+        is_canonical_mint = (
+            trade_type == TRADE_TYPE_MINT
+            and ((not is_bsc) or token_amount >= 100_000_000.0)
+        )
+        if is_canonical_mint:
+            if receiver:
+                mint_receivers.add(receiver)
+            if not has_genesis_mint:
+                has_genesis_mint = True
+                if ori_sender and ori_sender not in BSC_ZERO_AND_DEAD_ADDRESSES:
+                    dev_wallet = ori_sender
+                if (not is_bsc) and (not token_id) and receiver and receiver != "0x0":
+                    token_id = receiver
+                minted_supply_ui = max(minted_supply_ui, token_amount)
 
         parsed.append(
             {
@@ -172,7 +219,7 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
                 "seq_order": seq_order,
                 "sol_amount": sol_amount,
                 "token_amount": token_amount,
-                "gas_lamports": gas_lamports,
+                "gas_lamports": gas_val,
                 "caller": caller,
                 "receiver": receiver,
                 "ori_sender": ori_sender,
@@ -183,6 +230,12 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
     if not token_id:
         token_id = _sanitize_token_fallback(path)
 
+    launchpad = (
+        classify_bsc_launchpad(token_id, mint_receivers=mint_receivers, callers=callers_seen)
+        if is_bsc
+        else "pumpfun"
+    )
+
     return _reconstruct_token_events(
         parsed=parsed,
         token_id=token_id,
@@ -190,6 +243,8 @@ def parse_single_token_json(file_path: str | Path) -> List[Dict[str, Any]]:
         dev_wallet=dev_wallet,
         has_genesis_mint=has_genesis_mint,
         minted_supply_ui=minted_supply_ui,
+        chain=cfg.chain,
+        launchpad=launchpad,
     )
 
 
@@ -200,15 +255,25 @@ def _reconstruct_token_events(
     dev_wallet: str = "UNKNOWN_DEV",
     has_genesis_mint: bool = False,
     minted_supply_ui: float = 0.0,
+    chain: str = "sol",
+    launchpad: str = "pumpfun",
 ) -> List[Dict[str, Any]]:
     """Reconstruct chronological bonding-curve state, VWAP, and outer-pool isolation for one token."""
     if not parsed:
         return []
 
-    # Sort strictly: trade_type == 8 at index 0, then (block_id ASC, seq_order ASC)
+    cfg = get_chain_config(chain)
+    is_bsc = cfg.chain == "bsc"
+
+    # Sort strictly: genesis mint at index 0, then (block_id ASC, seq_order ASC)
     parsed.sort(
         key=lambda r: (
-            0 if r["trade_type"] == TRADE_TYPE_MINT else 1,
+            0
+            if (
+                r["trade_type"] == TRADE_TYPE_MINT
+                and ((not is_bsc) or r["token_amount"] >= 100_000_000.0)
+            )
+            else 1,
             r["block_id"],
             r["seq_order"],
         )
@@ -219,76 +284,109 @@ def _reconstruct_token_events(
     valid_slots = [r["block_id"] for r in parsed if r["block_id"] > 0]
     start_slot = min(valid_slots) if valid_slots else 0
 
-    # First pass to detect true graduation migration event (trade_type == 3)
-    # Distinguishes pool liquidity migration from ordinary mid-curve wallet-to-wallet SPL transfers
+    # First pass to detect opening swap price and true graduation migration event
     first_swap_price = 0.0
     raw_net_sol_check = 0.0
     max_raw_net_sol = 0.0
+    fee_rate = cfg.swap_fee_rate
     for r in parsed:
         tt = r["trade_type"]
         if (
             tt in (TRADE_TYPE_BUY, TRADE_TYPE_SELL)
-            and r["token_amount"] >= MIN_PRICE_UPDATE_TOKENS_UI
-            and r["sol_amount"] >= MIN_PRICE_UPDATE_SOL
+            and r["token_amount"] >= cfg.min_price_update_tokens_ui
+            and r["sol_amount"] >= cfg.min_price_update_coin
         ):
             p = r["sol_amount"] / (r["token_amount"] / 1_000_000.0)
             if first_swap_price <= 0.0 and p > 0.0:
                 first_swap_price = p
         if tt == TRADE_TYPE_BUY:
-            raw_net_sol_check += r["sol_amount"] * (1.0 - PUMPFUN_SWAP_FEE_RATE)
+            raw_net_sol_check += r["sol_amount"] * (1.0 - fee_rate)
         elif tt == TRADE_TYPE_SELL:
-            raw_net_sol_check -= r["sol_amount"] / (1.0 - PUMPFUN_SWAP_FEE_RATE)
+            raw_net_sol_check -= r["sol_amount"] / (1.0 - fee_rate)
         max_raw_net_sol = max(max_raw_net_sol, raw_net_sol_check)
+
+    # Strictly causal curve graduation benchmark selection (uses ONLY launchpad + swap 0, zero future info)
+    if is_bsc:
+        if launchpad == "flap" and 0.0 < first_swap_price < 0.0032:
+            grad_benchmark = BSC_FLAP_SMALL_GRAD_BNB
+            v_coin_init = 1.6
+        elif launchpad == "four_meme" and has_genesis_mint and first_swap_price > 0.0075:
+            grad_benchmark = BSC_FOUR_LARGE_GRAD_BNB
+            v_coin_init = 6.0
+        else:
+            grad_benchmark = BSC_GRADUATION_BNB_BENCHMARK
+            v_coin_init = BSC_VIRTUAL_BNB_INIT
+    else:
+        grad_benchmark = cfg.graduation_coin_benchmark
+        v_coin_init = cfg.virtual_coin_init
 
     # If file is mid-stream truncated (missing genesis mint), infer opening reserve from first swap price
     opening_sol_offset = 0.0
-    if not has_genesis_mint and 0.02 < first_swap_price < 2.0:
-        implied_v_sol = math.sqrt(
-            PUMPFUN_VIRTUAL_SOL_INIT * PUMPFUN_VIRTUAL_TOKENS_INIT_M * first_swap_price
-        )
-        opening_sol_offset = max(0.0, min(GRADUATION_SOL_BENCHMARK * 0.92, implied_v_sol - PUMPFUN_VIRTUAL_SOL_INIT))
+    if not has_genesis_mint and cfg.inner_min_price_coin_per_m < first_swap_price < (cfg.inner_max_price_coin_per_m * 3.0):
+        implied_v_sol = math.sqrt(v_coin_init * cfg.virtual_tokens_init_m * first_swap_price)
+        opening_sol_offset = max(0.0, min(grad_benchmark * 0.92, implied_v_sol - v_coin_init))
 
     peak_est_sol = opening_sol_offset + max_raw_net_sol
     supply_mig_floor = max(MIGRATION_MIN_TOKENS_UI, 0.08 * minted_supply_ui) if minted_supply_ui > 0 else MIGRATION_MIN_TOKENS_UI
 
     is_graduated = 0
     grad_slot = -1
-    for r in parsed:
-        if r["trade_type"] != TRADE_TYPE_GRAD_OR_TRANSFER:
-            continue
-        is_known_auth = r["ori_sender"] in KNOWN_MIGRATION_AUTHORITIES
-        is_pool_pda_migration = (
-            r["caller"] != r["ori_sender"]
-            and r["receiver"] not in KNOWN_NON_MIGRATION_RECEIVERS
-            and (
-                r["token_amount"] >= supply_mig_floor
-                or (minted_supply_ui > 0 and r["token_amount"] >= 0.08 * minted_supply_ui)
+    if is_bsc:
+        for r in parsed:
+            tt = r["trade_type"]
+            is_bsc_tt5_grad = (
+                tt == TRADE_TYPE_ADD_LIQ
+                and BSC_GRAD_MIN_TOKENS_UI <= r["token_amount"] <= BSC_GRAD_MAX_TOKENS_UI
+                and r["sol_amount"] >= BSC_GRAD_MIN_BNB
             )
-        )
-        is_synthetic_grad_marker = (
-            r["sol_amount"] == 0.0
-            and r["caller"] in ("0x0", "BONDING_CURVE_PDA", "MIGRATION_PDA")
-            and r["receiver"] not in KNOWN_NON_MIGRATION_RECEIVERS
-        )
-        if is_known_auth or is_pool_pda_migration or is_synthetic_grad_marker:
-            is_graduated = 1
-            grad_slot = r["block_id"] if grad_slot < 0 else min(grad_slot, r["block_id"])
-        elif (
-            minted_supply_ui > 0
-            and minted_supply_ui < 50_000_000.0
-            and peak_est_sol >= 0.88 * GRADUATION_SOL_BENCHMARK
-            and r["receiver"] not in KNOWN_NON_MIGRATION_RECEIVERS
-        ):
-            # Custom low-supply curve reaching graduation SOL benchmark with migration transfer
-            is_graduated = 1
-            grad_slot = r["block_id"] if grad_slot < 0 else max(grad_slot, r["block_id"])
+            is_bsc_lp_transfer_grad = (
+                tt == TRADE_TYPE_GRAD_OR_TRANSFER
+                and r["caller"] in BSC_KNOWN_LAUNCHPAD_CONTRACTS
+                and r["receiver"] not in BSC_ZERO_AND_DEAD_ADDRESSES
+                and r["receiver"] != token_id
+                and r["token_amount"] >= 150_000_000.0
+                and peak_est_sol >= 0.80 * grad_benchmark
+            )
+            if is_bsc_tt5_grad or is_bsc_lp_transfer_grad:
+                is_graduated = 1
+                grad_slot = r["block_id"] if grad_slot < 0 else min(grad_slot, r["block_id"])
+    else:
+        for r in parsed:
+            if r["trade_type"] != TRADE_TYPE_GRAD_OR_TRANSFER:
+                continue
+            is_known_auth = r["ori_sender"] in KNOWN_MIGRATION_AUTHORITIES
+            is_pool_pda_migration = (
+                r["caller"] != r["ori_sender"]
+                and r["receiver"] not in KNOWN_NON_MIGRATION_RECEIVERS
+                and (
+                    r["token_amount"] >= supply_mig_floor
+                    or (minted_supply_ui > 0 and r["token_amount"] >= 0.08 * minted_supply_ui)
+                )
+            )
+            is_synthetic_grad_marker = (
+                r["sol_amount"] == 0.0
+                and r["caller"] in ("0x0", "BONDING_CURVE_PDA", "MIGRATION_PDA")
+                and r["receiver"] not in KNOWN_NON_MIGRATION_RECEIVERS
+            )
+            if is_known_auth or is_pool_pda_migration or is_synthetic_grad_marker:
+                is_graduated = 1
+                grad_slot = r["block_id"] if grad_slot < 0 else min(grad_slot, r["block_id"])
+            elif (
+                minted_supply_ui > 0
+                and minted_supply_ui < 50_000_000.0
+                and peak_est_sol >= 0.88 * grad_benchmark
+                and r["receiver"] not in KNOWN_NON_MIGRATION_RECEIVERS
+            ):
+                # Custom low-supply curve reaching graduation benchmark with migration transfer
+                is_graduated = 1
+                grad_slot = r["block_id"] if grad_slot < 0 else max(grad_slot, r["block_id"])
 
     # Second pass: reconstruct tick-by-tick bonding curve state & VWAP
     # Strictly isolate post-migration outer-pool AMM trades (is_outer_pool = True)
     cum_net_sol = opening_sol_offset
     cum_buy_sol = 0.0
     cum_buy_tokens_m = 0.0
-    last_price = first_swap_price if first_swap_price > 0 else 0.028
+    last_price = first_swap_price if first_swap_price > 0 else cfg.default_open_price_coin_per_m
     prev_slot = start_slot
     migration_seen = False
 
@@ -299,19 +397,42 @@ def _reconstruct_token_events(
         tok = r["token_amount"]
         tok_m = tok / 1_000_000.0
 
-        is_mig_event = (
-            1
-            if (
-                is_graduated == 1
-                and tt == TRADE_TYPE_GRAD_OR_TRANSFER
-                and (
-                    r["ori_sender"] in KNOWN_MIGRATION_AUTHORITIES
-                    or (r["caller"] != r["ori_sender"] and r["token_amount"] >= supply_mig_floor)
-                    or r["caller"] in ("0x0", "BONDING_CURVE_PDA", "MIGRATION_PDA")
+        if is_bsc:
+            is_mig_event = (
+                1
+                if (
+                    is_graduated == 1
+                    and (
+                        (
+                            tt == TRADE_TYPE_ADD_LIQ
+                            and BSC_GRAD_MIN_TOKENS_UI <= tok <= BSC_GRAD_MAX_TOKENS_UI
+                            and sol >= BSC_GRAD_MIN_BNB
+                        )
+                        or (
+                            tt == TRADE_TYPE_GRAD_OR_TRANSFER
+                            and r["caller"] in BSC_KNOWN_LAUNCHPAD_CONTRACTS
+                            and r["receiver"] not in BSC_ZERO_AND_DEAD_ADDRESSES
+                            and r["receiver"] != token_id
+                            and tok >= 150_000_000.0
+                        )
+                    )
                 )
+                else 0
             )
-            else 0
-        )
+        else:
+            is_mig_event = (
+                1
+                if (
+                    is_graduated == 1
+                    and tt == TRADE_TYPE_GRAD_OR_TRANSFER
+                    and (
+                        r["ori_sender"] in KNOWN_MIGRATION_AUTHORITIES
+                        or (r["caller"] != r["ori_sender"] and r["token_amount"] >= supply_mig_floor)
+                        or r["caller"] in ("0x0", "BONDING_CURVE_PDA", "MIGRATION_PDA")
+                    )
+                )
+                else 0
+            )
 
         is_outer_pool = bool(
             migration_seen or (grad_slot > 0 and r["block_id"] > grad_slot)
@@ -321,8 +442,8 @@ def _reconstruct_token_events(
 
         is_valid_price_swap = (
             tt in (TRADE_TYPE_BUY, TRADE_TYPE_SELL)
-            and tok >= MIN_PRICE_UPDATE_TOKENS_UI
-            and sol >= MIN_PRICE_UPDATE_SOL
+            and tok >= cfg.min_price_update_tokens_ui
+            and sol >= cfg.min_price_update_coin
         )
         if is_valid_price_swap:
             raw_p = sol / tok_m
@@ -338,30 +459,37 @@ def _reconstruct_token_events(
 
         if not is_outer_pool:
             if tt == TRADE_TYPE_BUY:
-                cum_net_sol = max(0.0, cum_net_sol + sol * (1.0 - PUMPFUN_SWAP_FEE_RATE))
+                cum_net_sol = max(0.0, cum_net_sol + sol * (1.0 - fee_rate))
                 if is_valid_price_swap:
                     cum_buy_sol += sol
                     cum_buy_tokens_m += tok_m
             elif tt == TRADE_TYPE_SELL:
-                cum_net_sol = max(0.0, cum_net_sol - sol / (1.0 - PUMPFUN_SWAP_FEE_RATE))
+                cum_net_sol = max(0.0, cum_net_sol - sol / (1.0 - fee_rate))
 
         curve_pct = (
             100.0
             if is_outer_pool
-            else min(100.0, max(0.0, (cum_net_sol / GRADUATION_SOL_BENCHMARK) * 100.0))
+            else min(100.0, max(0.0, (cum_net_sol / grad_benchmark) * 100.0))
         )
         live_vwap = (cum_buy_sol / cum_buy_tokens_m) if cum_buy_tokens_m > 1e-9 else price_sol_per_m
 
         slot_delta = max(0, r["block_id"] - prev_slot) if tx_idx > 0 else 0
         prev_slot = r["block_id"]
 
-        trader_wallet = r["ori_sender"] if r["ori_sender"] and r["ori_sender"] != "0x0" else r["caller"]
-        mev_flag = is_vanity_mev_wallet(trader_wallet) or is_vanity_mev_wallet(r["caller"])
-        default_gas_flag = is_default_or_preset_gas(r["gas_lamports"])
+        trader_wallet = (
+            r["ori_sender"]
+            if r["ori_sender"] and r["ori_sender"] not in BSC_ZERO_AND_DEAD_ADDRESSES
+            else r["caller"]
+        )
+        mev_flag = is_vanity_mev_wallet(trader_wallet, chain=cfg.chain) or is_vanity_mev_wallet(
+            r["caller"], chain=cfg.chain
+        )
+        default_gas_flag = is_default_or_preset_gas(r["gas_lamports"], chain=cfg.chain)
 
         enriched.append(
             {
                 "token_id": token_id,
+                "launchpad": launchpad,
                 "source_file": source_file,
                 "has_genesis_mint": has_genesis_mint,
                 "dev_wallet": dev_wallet,
@@ -400,6 +528,7 @@ def _reconstruct_token_events(
 
 PARQUET_SCHEMA: Dict[str, pl.DataType] = {
     "token_id": pl.Utf8,
+    "launchpad": pl.Utf8,
     "source_file": pl.Utf8,
     "has_genesis_mint": pl.Boolean,
     "dev_wallet": pl.Utf8,
@@ -433,14 +562,14 @@ PARQUET_SCHEMA: Dict[str, pl.DataType] = {
 }
 
 
-def _process_batch_to_shard(args: Tuple[int, List[str], str]) -> Tuple[str, int, int]:
-    shard_id, file_strs, out_dir_str = args
+def _process_batch_to_shard(args: Tuple[int, List[str], str, str]) -> Tuple[str, int, int]:
+    shard_id, file_strs, out_dir_str, chain = args
     rows: List[Dict[str, Any]] = []
     token_count = 0
     seen_token_ids: set[str] = set()
 
     for f_str in file_strs:
-        token_rows = parse_single_token_json(f_str)
+        token_rows = parse_single_token_json(f_str, chain=chain)
         if not token_rows:
             continue
         tid = token_rows[0]["token_id"]
@@ -480,10 +609,12 @@ RAW_MULTI_SCHEMA: Dict[str, pl.DataType] = {
 
 
 def _parse_one_multi_token_file_to_chunks(
-    args: Tuple[int, str, str, int]
+    args: Tuple[int, str, str, int, str]
 ) -> List[str]:
     """Worker: stream-parse a single multi-token query_result JSON file into ZSTD raw chunks."""
-    file_idx, path_str, tmp_dir_str, chunk_rows = args
+    file_idx, path_str, tmp_dir_str, chunk_rows, chain = args
+    cfg = get_chain_config(chain)
+    is_bsc = cfg.chain == "bsc"
     path = Path(path_str)
     tmp_dir = Path(tmp_dir_str)
     chunk_paths: List[str] = []
@@ -502,14 +633,26 @@ def _parse_one_multi_token_file_to_chunks(
 
     def _append_row(row: Dict[str, Any], source_name: str, seq_val: int) -> None:
         tid = str(row.get("token_address") or "").strip()
-        # Strictly retain only canonical Pump.fun tokens (...pump)
-        if not tid or not tid.endswith(PUMPFUN_ADDRESS_SUFFIX):
-            return
+        if is_bsc:
+            tid = tid.lower()
+            if not tid or tid in BSC_EXCLUDED_BLUECHIP_TOKENS:
+                return
+        else:
+            # Strictly retain only canonical Pump.fun tokens (...pump)
+            if not tid or not tid.endswith(PUMPFUN_ADDRESS_SUFFIX):
+                return
         tt_val = _parse_int_clean(row.get("trade_type"), default=0)
-        sol_val = float(_parse_int_clean(row.get("amount_coin"), default=0)) / LAMPORTS_PER_SOL
-        # Reject non-SOL quote / decimal-corrupted swap rows
-        if tt_val in (TRADE_TYPE_BUY, TRADE_TYPE_SELL) and sol_val > PUMPFUN_MAX_SINGLE_SWAP_SOL:
+        sol_val = float(_parse_int_clean(row.get("amount_coin"), default=0)) / cfg.coin_decimals_factor
+        # Reject non-native quote / decimal-corrupted / whale outer-pool swap rows
+        if tt_val in (TRADE_TYPE_BUY, TRADE_TYPE_SELL) and sol_val > cfg.max_single_swap_coin:
             return
+        caller_val = str(row.get("caller") or "").strip()
+        receiver_val = str(row.get("receiver") or "").strip()
+        ori_val = str(row.get("ori_sender") or "").strip()
+        if is_bsc:
+            caller_val = caller_val.lower()
+            receiver_val = receiver_val.lower()
+            ori_val = ori_val.lower()
         buf["token_id"].append(tid)
         buf["source_file"].append(source_name)
         buf["trade_type"].append(tt_val)
@@ -517,11 +660,11 @@ def _parse_one_multi_token_file_to_chunks(
         buf["block_time"].append(_parse_int_clean(row.get("block_time"), default=0))
         buf["seq_order"].append(seq_val)
         buf["sol_amount"].append(sol_val)
-        buf["token_amount"].append(float(_parse_int_clean(row.get("amount_token"), default=0)) / TOKEN_DECIMALS_FACTOR)
-        buf["gas_lamports"].append(_parse_int_clean(row.get("gas"), default=0))
-        buf["caller"].append(str(row.get("caller") or "").strip())
-        buf["receiver"].append(str(row.get("receiver") or "").strip())
-        buf["ori_sender"].append(str(row.get("ori_sender") or "").strip())
+        buf["token_amount"].append(float(_parse_int_clean(row.get("amount_token"), default=0)) / cfg.token_decimals_factor)
+        buf["gas_lamports"].append(_clamp_gas_int64(_parse_int_clean(row.get("gas"), default=0)))
+        buf["caller"].append(caller_val)
+        buf["receiver"].append(receiver_val)
+        buf["ori_sender"].append(ori_val)
         # Strictly strip launch_time & launch_datetime; keep only grad_time_label for audit
         buf["grad_time_label"].append(_parse_int_clean(row.get("launch_time"), default=0))
         if len(buf["token_id"]) >= chunk_rows:
@@ -563,12 +706,13 @@ def _stream_multi_token_files_to_raw_chunks(
     tmp_dir: Path,
     chunk_rows: int = 250_000,
     max_workers: int | None = None,
+    chain: str = "sol",
 ) -> List[Path]:
     """Stream huge multi-token query_result_*.json files into compact ZSTD Parquet chunks in parallel."""
     tmp_dir.mkdir(parents=True, exist_ok=True)
     sorted_paths = sorted(json_paths)
     tasks = [
-        (file_idx, str(path), str(tmp_dir), chunk_rows)
+        (file_idx, str(path), str(tmp_dir), chunk_rows, chain)
         for file_idx, path in enumerate(sorted_paths)
     ]
     workers = max_workers or min(len(tasks), max(1, (os.cpu_count() or 2)))
@@ -584,10 +728,12 @@ def _stream_multi_token_files_to_raw_chunks(
 
 
 def _reconstruct_bucket_worker(
-    args: Tuple[int, List[str], int, int, str]
+    args: Tuple[int, List[str], int, int, str, str]
 ) -> str:
     """Worker: deduplicate and reconstruct all tokens belonging to one hash bucket."""
-    bucket_id, raw_chunk_strs, n_hash_buckets, shard_id, out_dir_str = args
+    bucket_id, raw_chunk_strs, n_hash_buckets, shard_id, out_dir_str, chain = args
+    cfg = get_chain_config(chain)
+    is_bsc = cfg.chain == "bsc"
     df_b = (
         pl.scan_parquet(raw_chunk_strs)
         .filter((pl.col("token_id").hash() % n_hash_buckets) == bucket_id)
@@ -611,48 +757,83 @@ def _reconstruct_bucket_worker(
     out_rows: List[Dict[str, Any]] = []
     for (tid,), grp in df_b.partition_by("token_id", as_dict=True).items():
         recs = grp.to_dicts()
+        tid_str = str(tid)
         dev_wallet = "UNKNOWN_DEV"
         has_genesis_mint = False
         minted_supply_ui = 0.0
         source_file = recs[0]["source_file"]
-        for r in recs:
-            if r["trade_type"] == TRADE_TYPE_MINT and not has_genesis_mint:
-                has_genesis_mint = True
-                if r["ori_sender"] and r["ori_sender"] != "0x0":
-                    dev_wallet = r["ori_sender"]
-                minted_supply_ui = max(minted_supply_ui, r["token_amount"])
+        mint_receivers: set[str] = set()
+        callers_seen: set[str] = set()
+        has_bsc_tt5_grad = False
 
-        # Guard 1: If genesis mint present, enforce standard 1B Pump.fun token supply
+        # Sort records earliest-first for deterministic genesis mint & dev attribution
+        recs_chrono = sorted(recs, key=lambda x: (x["block_id"], x["seq_order"]))
+        for r in recs_chrono:
+            if r["caller"]:
+                callers_seen.add(r["caller"])
+            if is_bsc and r["trade_type"] == TRADE_TYPE_ADD_LIQ:
+                if BSC_GRAD_MIN_TOKENS_UI <= r["token_amount"] <= BSC_GRAD_MAX_TOKENS_UI and r["sol_amount"] >= BSC_GRAD_MIN_BNB:
+                    has_bsc_tt5_grad = True
+            is_canon_mint = (
+                r["trade_type"] == TRADE_TYPE_MINT
+                and ((not is_bsc) or r["token_amount"] >= 100_000_000.0)
+            )
+            if is_canon_mint:
+                if r["receiver"]:
+                    mint_receivers.add(r["receiver"])
+                if not has_genesis_mint:
+                    has_genesis_mint = True
+                    if r["ori_sender"] and r["ori_sender"] not in BSC_ZERO_AND_DEAD_ADDRESSES:
+                        dev_wallet = r["ori_sender"]
+                    minted_supply_ui = max(minted_supply_ui, r["token_amount"])
+
+        launchpad = (
+            classify_bsc_launchpad(tid_str, mint_receivers=mint_receivers, callers=callers_seen)
+            if is_bsc
+            else "pumpfun"
+        )
+
+        # Guard 0 (BSC All-Inner-Pool Admission):
+        # Retain Four.meme (*4444/*ffff), Flap (*7777/*8888), known launchpad contracts,
+        # OR any other BSC launchpad token exhibiting canonical 1B genesis mint / TT5 graduation.
+        if is_bsc:
+            is_known_lp = launchpad in ("four_meme", "flap")
+            has_1b_mint = has_genesis_mint and (cfg.min_mint_supply_ui <= minted_supply_ui <= cfg.max_mint_supply_ui)
+            if not (is_known_lp or has_1b_mint or has_bsc_tt5_grad):
+                continue
+
+        # Guard 1: If genesis mint present, enforce standard 1B token supply
         if has_genesis_mint and not (
-            PUMPFUN_MIN_MINT_SUPPLY_UI <= minted_supply_ui <= PUMPFUN_MAX_MINT_SUPPLY_UI
+            cfg.min_mint_supply_ui <= minted_supply_ui <= cfg.max_mint_supply_ui
         ):
             continue
 
-        # Guard 2: Verify opening swap price lies on the Pump.fun inner bonding curve
-        # (excludes old already-graduated Raydium/PumpSwap AMM ...pump tokens trading >0.55 or dumped <0.020 SOL/M)
-        sorted_swaps = sorted(
-            (
-                r
-                for r in recs
-                if r["trade_type"] in (TRADE_TYPE_BUY, TRADE_TYPE_SELL)
-                and r["sol_amount"] >= MIN_PRICE_UPDATE_SOL
-                and r["token_amount"] >= MIN_PRICE_UPDATE_TOKENS_UI
-            ),
-            key=lambda x: (x["block_id"], x["seq_order"]),
-        )
+        # Guard 2: Verify opening swap price lies on the inner bonding curve
+        # (excludes old already-graduated AMM tokens and non-native USD-quoted pools)
+        sorted_swaps = [
+            r
+            for r in recs_chrono
+            if r["trade_type"] in (TRADE_TYPE_BUY, TRADE_TYPE_SELL)
+            and r["sol_amount"] >= cfg.min_price_update_coin
+            and r["token_amount"] >= cfg.min_price_update_tokens_ui
+        ]
+        if is_bsc and not sorted_swaps and not has_genesis_mint and not has_bsc_tt5_grad:
+            continue
         if sorted_swaps:
             first_p = sorted_swaps[0]["sol_amount"] / (sorted_swaps[0]["token_amount"] / 1_000_000.0)
-            if not (PUMPFUN_INNER_MIN_PRICE_SOL_PER_M <= first_p <= PUMPFUN_INNER_MAX_PRICE_SOL_PER_M):
+            if not (cfg.inner_min_price_coin_per_m <= first_p <= cfg.inner_max_price_coin_per_m):
                 continue
 
         out_rows.extend(
             _reconstruct_token_events(
                 parsed=recs,
-                token_id=str(tid),
+                token_id=tid_str,
                 source_file=source_file,
                 dev_wallet=dev_wallet,
                 has_genesis_mint=has_genesis_mint,
                 minted_supply_ui=minted_supply_ui,
+                chain=cfg.chain,
+                launchpad=launchpad,
             )
         )
 
@@ -673,6 +854,7 @@ def _process_multi_token_jsons_to_shards(
     start_shard_id: int = 0,
     n_hash_buckets: int = 16,
     max_workers: int | None = None,
+    chain: str = "sol",
 ) -> int:
     """Convert multi-token query_result JSON dumps to ZSTD Parquet shards using multi-process workers."""
     import shutil
@@ -680,19 +862,19 @@ def _process_multi_token_jsons_to_shards(
     tmp_dir = out_dir / "_tmp_multi_raw"
     try:
         raw_chunks = _stream_multi_token_files_to_raw_chunks(
-            json_paths, tmp_dir, max_workers=max_workers
+            json_paths, tmp_dir, max_workers=max_workers, chain=chain
         )
         if not raw_chunks:
             return start_shard_id
 
         raw_chunk_strs = [str(p) for p in raw_chunks]
         bucket_tasks = [
-            (b, raw_chunk_strs, n_hash_buckets, start_shard_id + b, str(out_dir))
+            (b, raw_chunk_strs, n_hash_buckets, start_shard_id + b, str(out_dir), chain)
             for b in range(n_hash_buckets)
         ]
-        # Cap workers to avoid multiplying Polars memory across too many processes
+        # Scale workers to all available cores (up to 16) for fast multi-core bucket reconstruction
         cpu_cnt = os.cpu_count() or 2
-        workers = max_workers or min(n_hash_buckets, max(1, min(8, cpu_cnt)))
+        workers = max_workers or min(n_hash_buckets, max(1, min(16, cpu_cnt)))
         written = 0
         if workers <= 1 or len(bucket_tasks) == 1:
             for bt in bucket_tasks:
@@ -714,8 +896,10 @@ def convert_json_dir_to_parquet(
     parquet_out_dir: str | Path,
     files_per_shard: int = 100,
     max_workers: int | None = None,
+    chain: str = "sol",
 ) -> pl.DataFrame:
     """Convert raw JSON directory (single-token or multi-token query_result dumps) into ZSTD Parquet shards."""
+    cfg = get_chain_config(chain)
     raw_dir = Path(raw_json_dir)
     out_dir = Path(parquet_out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -741,10 +925,10 @@ def convert_json_dir_to_parquet(
 
     next_shard_id = 0
     if single_jsons:
-        batches: List[Tuple[int, List[str], str]] = []
+        batches: List[Tuple[int, List[str], str, str]] = []
         for idx in range(0, len(single_jsons), max(1, files_per_shard)):
             chunk = [str(p) for p in single_jsons[idx : idx + files_per_shard]]
-            batches.append((len(batches), chunk, str(out_dir)))
+            batches.append((len(batches), chunk, str(out_dir), cfg.chain))
 
         workers = max_workers or min(len(batches), max(1, (os.cpu_count() or 2)))
         if workers <= 1 or len(batches) == 1:
@@ -756,12 +940,14 @@ def convert_json_dir_to_parquet(
         next_shard_id = len(batches)
 
     if multi_jsons:
-        n_buckets = 16 if len(multi_jsons) >= 2 else 4
+        n_buckets = 32 if len(multi_jsons) >= 8 else (16 if len(multi_jsons) >= 2 else 4)
         _process_multi_token_jsons_to_shards(
             multi_jsons,
             out_dir=out_dir,
             start_shard_id=next_shard_id,
             n_hash_buckets=n_buckets,
+            max_workers=max_workers,
+            chain=cfg.chain,
         )
 
     shards = sorted(out_dir.glob("trades_part_*.parquet"))

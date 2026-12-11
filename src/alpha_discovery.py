@@ -9,8 +9,10 @@ Runs automatically on every batch without hardcoded human curve assumptions to d
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -20,6 +22,8 @@ from sklearn.cluster import KMeans
 from sklearn.tree import DecisionTreeRegressor
 
 from src.config import (
+    BSC_KNOWN_LAUNCHPAD_CONTRACTS,
+    BSC_ZERO_AND_DEAD_ADDRESSES,
     KNOWN_NON_MIGRATION_RECEIVERS,
     KNOWN_MIGRATION_AUTHORITIES,
     MAX_INNER_RETURN_CLIP_PCT,
@@ -29,6 +33,7 @@ from src.config import (
     TRADE_TYPE_MINT,
     TRADE_TYPE_SELL,
     assert_no_leakage_columns,
+    get_chain_config,
 )
 from src.master3_entry_ev import compute_delayed_fill_prices_for_token
 from src.master5_burner_syndicates import build_master5_burner_syndicates
@@ -65,10 +70,11 @@ def _sim_discovery_return(
     tp_pct: float = 0.45,
     sl_pct: float = 0.16,
     max_hold_sec: int = 75,
+    swap_fee_rate: float = PUMPFUN_SWAP_FEE_RATE,
 ) -> float:
-    """Causal adaptive trade outcome with next-tick fill slippage, insider-dump abort & 2% round-trip fee."""
+    """Causal adaptive trade outcome with next-tick fill slippage, insider-dump abort & round-trip fee."""
     n = len(prices)
-    fee_mult = 1.0 - 2.0 * PUMPFUN_SWAP_FEE_RATE
+    fee_mult = 1.0 - 2.0 * swap_fee_rate
     t0 = int(bts[f_idx])
     peak = f_price
     for j in range(f_idx + 1, n):
@@ -161,8 +167,12 @@ def _extract_tree_leaf_rules(
 
 def _scan_2d_subgroup_hypotheses(
     df_cand: pl.DataFrame,
+    chain: str = "sol",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Scan interpretable 2-condition microstructure hypotheses with strict Train -> OOS validation."""
+    cfg = get_chain_config(chain)
+    n10_lo, n10_hi = cfg.discovery_net10_thresholds
+    coin = cfg.coin_symbol
     if df_cand.height < 40:
         return [], []
 
@@ -187,8 +197,8 @@ def _scan_2d_subgroup_hypotheses(
         ("buyer_dispersion >= 0.58", pl.col("buyer_dispersion") >= 0.58),
         ("buyer_dispersion >= 0.50", pl.col("buyer_dispersion") >= 0.50),
         ("buyer_dispersion < 0.35", pl.col("buyer_dispersion") < 0.35),
-        ("net10s_sol >= 4.0", pl.col("net10s_sol") >= 4.0),
-        ("net10s_sol >= 3.0", pl.col("net10s_sol") >= 3.0),
+        (f"net10s_{coin.lower()} >= {n10_hi}", pl.col("net10s_sol") >= n10_hi),
+        (f"net10s_{coin.lower()} >= {n10_lo}", pl.col("net10s_sol") >= n10_lo),
         ("vwap_ratio >= 1.02", pl.col("vwap_ratio") >= 1.02),
         ("s01_offload_ratio == 0.0 (Bundle Locked)", pl.col("s01_offload_ratio") <= 0.01),
         ("s01_offload_ratio >= 0.80 (Bundle Cleared)", pl.col("s01_offload_ratio") >= 0.80),
@@ -256,12 +266,18 @@ def _scan_2d_subgroup_hypotheses(
 def run_alpha_discovery(
     trades_df: pl.DataFrame,
     output_dir: str | Path | None = None,
+    chain: str = "sol",
 ) -> Dict[str, Any]:
     """Execute full bottom-up data exploration: subgroup rule mining, archetype clustering, and burner-dev linking."""
     assert_no_leakage_columns(list(DISCOVERY_FEATURE_COLUMNS))
+    cfg = get_chain_config(chain)
+    is_bsc = cfg.chain == "bsc"
 
     if trades_df.height == 0:
         empty_res = {
+            "chain": cfg.chain,
+            "coin_symbol": cfg.coin_symbol,
+            "evaluated_candidate_signals": 0,
             "discovered_alpha_structures": [],
             "discovered_lethal_structures": [],
             "unsupervised_pool_archetypes": [],
@@ -306,12 +322,34 @@ def run_alpha_discovery(
     n_train_toks = max(1, int(len(tok_ordered) * 0.60))
     train_token_ids: Set[str] = set(str(x) for x in tok_ordered[:n_train_toks])
 
+    cand_rows, pool_arch_rows, bundler_links, spl_links = _run_discovery_token_scan(
+        inner_df=inner_df,
+        global_bots=global_bots,
+        dev_prior=dev_prior,
+        train_token_ids=train_token_ids,
+        chain=cfg.chain,
+    )
+    return _finalize_alpha_discovery(
+        trades_df=trades_df,
+        cand_rows=cand_rows,
+        pool_arch_rows=pool_arch_rows,
+        output_dir=output_dir,
+        chain=cfg.chain,
+    )
+
+
+def _discovery_token_chunk(
+    args: Tuple[List[pl.DataFrame], Set[str], Dict[str, int], Set[str], str]
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Tuple[str, str]], List[Tuple[str, str]]]:
+    parts_chunk, global_bots, dev_prior, train_token_ids, chain = args
+    cfg = get_chain_config(chain)
+    is_bsc = cfg.chain == "bsc"
     cand_rows: List[Dict[str, Any]] = []
     pool_arch_rows: List[Dict[str, Any]] = []
     bundler_links: List[Tuple[str, str]] = []
     spl_links: List[Tuple[str, str]] = []
 
-    for part in inner_df.partition_by("token_id", maintain_order=True):
+    for part in parts_chunk:
         tid = str(part["token_id"][0])
         dev_w = str(part["dev_wallet"][0] or "")
         has_mint = bool(part["has_genesis_mint"][0])
@@ -348,6 +386,18 @@ def run_alpha_discovery(
             w = ws[k]
             rcv = rcvs[k]
             if tt == TRADE_TYPE_GRAD_OR_TRANSFER:
+                if is_bsc:
+                    is_non_disp_bsc = (
+                        rcv == tid
+                        or rcv in BSC_ZERO_AND_DEAD_ADDRESSES
+                        or rcv in BSC_KNOWN_LAUNCHPAD_CONTRACTS
+                        or w in BSC_KNOWN_LAUNCHPAD_CONTRACTS
+                    )
+                    if not is_non_disp_bsc and toks[k] >= 1_000_000.0:
+                        spl_c += 1
+                        if dev_w and dev_w != "UNKNOWN_DEV" and w == dev_w and rcv:
+                            spl_links.append((dev_w, rcv))
+                    continue
                 is_mig = (w in KNOWN_MIGRATION_AUTHORITIES) or (toks[k] >= 50_000_000.0 and rcv not in KNOWN_NON_MIGRATION_RECEIVERS)
                 if not is_mig and rcv not in KNOWN_NON_MIGRATION_RECEIVERS and toks[k] >= 1_000_000.0:
                     spl_c += 1
@@ -360,7 +410,7 @@ def run_alpha_discovery(
                 wb_tok[w] = wb_tok.get(w, 0.0) + float(toks[k])
             elif tt == TRADE_TYPE_SELL and w:
                 ws_tok[w] = ws_tok.get(w, 0.0) + float(toks[k])
-                if ws_tok[w] > wb_tok.get(w, 0.0) * 1.10 + 1_500_000.0 and sols[k] >= 0.15:
+                if ws_tok[w] > wb_tok.get(w, 0.0) * 1.10 + 1_500_000.0 and sols[k] >= cfg.insider_min_buy_coin:
                     zbd_flag = True
                     local_t3_wallets.add(w)
             sw_idx_map.append(k)
@@ -383,7 +433,7 @@ def run_alpha_discovery(
         s_ws = [ws[idx] for idx in sw_idx_map]
         s_zbd = np.array(zbd_at_sw, dtype=bool)
 
-        auto_fill, auto_idx, _, _ = compute_delayed_fill_prices_for_token(s_bids, s_prices)
+        auto_fill, auto_idx, _, _ = compute_delayed_fill_prices_for_token(s_bids, s_prices, chain=cfg.chain)
 
         # First pass to locate causal s01_first_sell_idx for realistic insider-sell abort
         s01_first_sell_idx = -1
@@ -394,12 +444,15 @@ def run_alpha_discovery(
             sol_p = float(s_sols[i_pre])
             tok_p = float(s_toks[i_pre])
             soff_p = int(s_bids[i_pre] - start_slot)
-            is_s01_p = has_mint and ((w_p == dev_w) or (soff_p <= 1 and not s_mevs[i_pre] and w_p not in global_bots and sol_p >= 0.1))
+            is_s01_p = has_mint and (
+                (w_p == dev_w)
+                or (soff_p <= 1 and not s_mevs[i_pre] and w_p not in global_bots and sol_p >= cfg.s01_bundler_min_buy_coin)
+            )
             if tt_p == TRADE_TYPE_BUY and is_s01_p and soff_p <= 2:
                 tmp_s01_bag[w_p] = tmp_s01_bag.get(w_p, 0.0) + tok_p
             elif tt_p == TRADE_TYPE_SELL and w_p in tmp_s01_bag and tmp_s01_bag[w_p] > 0:
                 tmp_s01_bag[w_p] -= min(tmp_s01_bag[w_p], tok_p)
-                if s01_first_sell_idx < 0 and sol_p >= 0.3:
+                if s01_first_sell_idx < 0 and sol_p >= cfg.insider_first_sell_min_coin:
                     s01_first_sell_idx = i_pre
             if tt_p == TRADE_TYPE_SELL and s_zbd[i_pre] and s01_first_sell_idx < 0:
                 s01_first_sell_idx = i_pre
@@ -432,7 +485,10 @@ def run_alpha_discovery(
             tok = float(s_toks[i])
             soff = int(s_bids[i] - start_slot)
 
-            is_s01 = has_mint and ((w == dev_w) or (soff <= 1 and not s_mevs[i] and w not in global_bots and sol >= 0.1))
+            is_s01 = has_mint and (
+                (w == dev_w)
+                or (soff <= 1 and not s_mevs[i] and w not in global_bots and sol >= cfg.s01_bundler_min_buy_coin)
+            )
             if tt == TRADE_TYPE_BUY and is_s01 and soff <= 2:
                 s01_bag[w] = s01_bag.get(w, 0.0) + tok
                 s01_init_tok += tok
@@ -456,7 +512,7 @@ def run_alpha_discovery(
                 org_buyers.add(w)
                 org_buy_txs += 1
 
-            if w and sol < 0.25:
+            if w and sol < cfg.bump_bot_max_coin:
                 bc = bump_cnt.setdefault(w, [0, 0])
                 bc[0 if tt == TRADE_TYPE_BUY else 1] += 1
                 if bc[0] >= 3 and bc[1] >= 3:
@@ -491,16 +547,16 @@ def run_alpha_discovery(
                         elif s_tts[k10] == TRADE_TYPE_SELL:
                             net10 -= float(s_sols[k10])
 
-                    if z_bucket not in zone_hit or (len(u10_set) >= 7 and net10 >= 2.5 and not surge_captured):
+                    if z_bucket not in zone_hit or (len(u10_set) >= 7 and net10 >= cfg.discovery_surge_net10_coin and not surge_captured):
                         zone_hit.add(z_bucket)
-                        if len(u10_set) >= 7 and net10 >= 2.5:
+                        if len(u10_set) >= 7 and net10 >= cfg.discovery_surge_net10_coin:
                             surge_captured = True
                         sup_pct = (s01_init_tok / 1e9) * 100.0
                         unex_pct = max(0.0, (s01_init_tok - s01_sold_tok) / 1e9 * 100.0)
                         off_ratio = (s01_sold_tok / s01_init_tok) if s01_init_tok > 1.0 else 1.0
                         mid_bleed = 1 if (sup_pct >= 12.0 and 0.05 <= off_ratio <= 0.70) else 0
                         ret_pct = _sim_discovery_return(
-                            s_prices, s_curves, s_bts, s_zbd, s01_first_sell_idx, fi, fp
+                            s_prices, s_curves, s_bts, s_zbd, s01_first_sell_idx, fi, fp, swap_fee_rate=cfg.swap_fee_rate
                         )
 
                         cand_rows.append({
@@ -531,7 +587,7 @@ def run_alpha_discovery(
             for tw in local_t3_wallets:
                 spl_links.append((dev_w, tw))
 
-        if has_mint and (ins_buy_sol >= 0.3 or retail_buy_sol >= 0.5):
+        if has_mint and (ins_buy_sol >= cfg.insider_first_sell_min_coin or retail_buy_sol >= cfg.cook_denom_min_coin):
             pool_arch_rows.append({
                 "token_id": tid,
                 "dev_wallet": dev_w,
@@ -546,12 +602,59 @@ def run_alpha_discovery(
                 "insider_net_sol": ins_sell_sol - ins_buy_sol,
             })
 
+    return cand_rows, pool_arch_rows, bundler_links, spl_links
+
+
+def _run_discovery_token_scan(
+    inner_df: pl.DataFrame,
+    global_bots: Set[str],
+    dev_prior: Dict[str, int],
+    train_token_ids: Set[str],
+    chain: str,
+    max_workers: int | None = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Tuple[str, str]], List[Tuple[str, str]]]:
+    parts = inner_df.partition_by("token_id", maintain_order=True)
+    workers = max_workers or min(12, max(1, os.cpu_count() or 1))
+    if workers > 1 and len(parts) >= 200:
+        n_chunks = min(len(parts), workers * 2)
+        chunk_sz = (len(parts) + n_chunks - 1) // n_chunks
+        tasks = []
+        for idx in range(0, len(parts), chunk_sz):
+            chunk = parts[idx : idx + chunk_sz]
+            tids = {str(p["token_id"][0]) for p in chunk}
+            sub_dp = {t: dev_prior.get(t, 0) for t in tids}
+            sub_tr = tids & train_token_ids
+            tasks.append((chunk, global_bots, sub_dp, sub_tr, chain))
+        c_all: List[Dict[str, Any]] = []
+        a_all: List[Dict[str, Any]] = []
+        b_all: List[Tuple[str, str]] = []
+        s_all: List[Tuple[str, str]] = []
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for c_r, a_r, b_l, s_l in pool.map(_discovery_token_chunk, tasks):
+                c_all.extend(c_r)
+                a_all.extend(a_r)
+                b_all.extend(b_l)
+                s_all.extend(s_l)
+        return c_all, a_all, b_all, s_all
+    return _discovery_token_chunk((parts, global_bots, dev_prior, train_token_ids, chain))
+
+
+def _finalize_alpha_discovery(
+    trades_df: pl.DataFrame,
+    cand_rows: List[Dict[str, Any]],
+    pool_arch_rows: List[Dict[str, Any]],
+    output_dir: str | Path | None,
+    chain: str,
+) -> Dict[str, Any]:
+    cfg = get_chain_config(chain)
+    is_bsc = cfg.chain == "bsc"
+
     # 1. Decision Tree + 2D Subgroup Rule Discovery
     alpha_rules: List[Dict[str, Any]] = []
     lethal_rules: List[Dict[str, Any]] = []
     if len(cand_rows) >= 40:
         df_cand = pl.DataFrame(cand_rows)
-        a_2d, l_2d = _scan_2d_subgroup_hypotheses(df_cand)
+        a_2d, l_2d = _scan_2d_subgroup_hypotheses(df_cand, chain=cfg.chain)
         alpha_rules.extend(a_2d)
         lethal_rules.extend(l_2d)
 
@@ -597,7 +700,7 @@ def run_alpha_discovery(
                 "tokens_count": sub.height,
                 "share_pct": round(sub.height / pdf.height * 100.0, 2),
                 "grad_rate": round(float(sub["is_grad"].mean() or 0.0), 4),
-                "insider_win_rate": round(float((sub["insider_net_sol"] > 0.05).mean()), 3),
+                "insider_win_rate": round(float((sub["insider_net_sol"] > (0.01 if is_bsc else 0.05)).mean()), 3),
                 "med_s01_lock_pct": round(float(sub["s01_lock_pct"].median() or 0.0), 2),
                 "pct_using_spl_dumper": round(float((sub["zero_buy_dumpers"] > 0).mean()), 3),
                 "pct_using_bump_bot": round(float((sub["bump_bots"] > 0).mean()), 3),
@@ -609,10 +712,12 @@ def run_alpha_discovery(
         archetypes_summary.sort(key=lambda x: x["total_insider_net_sol"], reverse=True)
 
     # 3. Burner-Dev Rotation Syndicate Graph (delegated to Master Table 5 single source of truth)
-    _, m5_watchlist = build_master5_burner_syndicates(trades_df)
+    _, m5_watchlist = build_master5_burner_syndicates(trades_df, chain=cfg.chain)
     syndicate_list: List[Dict[str, Any]] = m5_watchlist.get("top_syndicates", [])
 
     payload: Dict[str, Any] = {
+        "chain": cfg.chain,
+        "coin_symbol": cfg.coin_symbol,
         "evaluated_candidate_signals": len(cand_rows),
         "discovered_alpha_structures": alpha_rules[:10],
         "discovered_lethal_structures": lethal_rules[:10],
@@ -632,8 +737,11 @@ def run_alpha_discovery(
 
 
 def _render_discovery_md(payload: Dict[str, Any]) -> str:
+    coin = payload.get("coin_symbol", "SOL")
+    chain_lbl = payload.get("chain", "sol").upper()
+    xfer_lbl = "ERC20" if chain_lbl == "BSC" else "SPL"
     lines = [
-        "# 自动微观结构探索与规律发现报告 (`Alpha & Lethal Pattern Discovery`)",
+        f"# {chain_lbl} 自动微观结构探索与规律发现报告 (`Alpha & Lethal Pattern Discovery`)",
         "",
         f"- **扫描候选信号点总数**：`{payload['evaluated_candidate_signals']:,}`（严格时间前后切分 `60% 探索集 -> 40% 样本外验证集`）",
         "",
@@ -664,7 +772,7 @@ def _render_discovery_md(payload: Dict[str, Any]) -> str:
 
     lines.extend(["", "## 3. 无监督自动聚类的庄家操盘流派 (`Unsupervised Pool Archetypes`)"])
     if payload["unsupervised_pool_archetypes"]:
-        lines.append("| 聚类编号 | 盘数 (占比) | 毕业率 | 内部人胜率 | 中位 Slot0/1 锁筹 | SPL隐身砸盘率 | BumpBot率 | 内部人总净利 (SOL) |")
+        lines.append(f"| 聚类编号 | 盘数 (占比) | 毕业率 | 内部人胜率 | 中位首块锁筹 | {xfer_lbl}隐身砸盘率 | BumpBot率 | 内部人总净利 ({coin}) |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for a in payload["unsupervised_pool_archetypes"]:
             lines.append(
@@ -675,7 +783,7 @@ def _render_discovery_md(payload: Dict[str, Any]) -> str:
 
     lines.extend(["", "## 4. 自动顺藤摸瓜识破的「换壳烧录 Dev」隐身集团 (`Master 5 Burner-Dev Syndicates`)"])
     if payload["burner_dev_rotation_syndicates"]:
-        lines.append("| 集团代号 | 黑/白名单定性 | 烧录 Dev 数 | 私有桥接号数 | 发盘数 | 毕业数 (率) | 集团总净利 (SOL) |")
+        lines.append(f"| 集团代号 | 黑/白名单定性 | 烧录 Dev 数 | 私有桥接号数 | 发盘数 | 毕业数 (率) | 集团总净利 ({coin}) |")
         lines.append("| :---: | :--- | :---: | :---: | :---: | :---: | :---: |")
         for s in payload["burner_dev_rotation_syndicates"][:12]:
             bridges_cnt = int(s.get("bundler_bridge_wallets_count", 0)) + int(s.get("spl_dumper_bridge_wallets_count", 0))

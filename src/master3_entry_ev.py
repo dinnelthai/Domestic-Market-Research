@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import math
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -18,6 +20,7 @@ from src.config import (
     TRADE_TYPE_BUY,
     TRADE_TYPE_SELL,
     assert_no_leakage_columns,
+    get_chain_config,
 )
 from src.etl_parquet import extract_early_window_features
 
@@ -30,15 +33,17 @@ def _curve_bucket_label(pct: float) -> str:
 def compute_delayed_fill_prices_for_token(
     block_ids: np.ndarray,
     prices: np.ndarray,
+    chain: str = "sol",
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized/O(N) two-pointer computation of delayed realistic entry fills for a single token's swaps.
 
     Returns:
-      - auto_fill_price: fill price under Auto-Bot latency (1-2 slots OR >= +3 trades)
+      - auto_fill_price: fill price under Auto-Bot latency (1-2 slots/blocks OR >= +3 trades)
       - auto_fill_idx: index of first filled swap under Auto-Bot mode (-1 if unfillable)
-      - manual_fill_price: fill price under Manual Trader latency (first swap block >= +5 slots)
+      - manual_fill_price: fill price under Manual Trader latency (SOL 5-8 slots / BSC 4-7 blocks ~2-3.5s)
       - manual_fill_idx: index of first filled swap under Manual mode (-1 if unfillable)
     """
+    cfg = get_chain_config(chain)
     n = len(prices)
     auto_fill = np.full(n, np.nan, dtype=np.float64)
     auto_idx = np.full(n, -1, dtype=np.int64)
@@ -48,8 +53,9 @@ def compute_delayed_fill_prices_for_token(
     if n < 2:
         return auto_fill, auto_idx, manual_fill, manual_idx
 
-    auto_min_slot, auto_max_slot = AUTO_BOT_SLOT_DELAY_RANGE
-    man_min_slot, man_max_slot = MANUAL_TRADER_SLOT_DELAY_RANGE
+    auto_min_slot, auto_max_slot = cfg.auto_bot_slot_delay_range
+    man_min_slot, man_max_slot = cfg.manual_trader_slot_delay_range
+    auto_min_trade_offset = cfg.auto_bot_min_trade_offset
 
     p_auto = 0
     p_man = 0
@@ -57,12 +63,12 @@ def compute_delayed_fill_prices_for_token(
     for i in range(n):
         sig_slot = block_ids[i]
 
-        # Auto-Bot: advance pointer to max(i + AUTO_BOT_MIN_TRADE_OFFSET, first trade >= sig_slot + auto_min_slot)
+        # Auto-Bot: advance pointer to max(i + auto_min_trade_offset, first trade >= sig_slot + auto_min_slot)
         if p_auto <= i:
             p_auto = i + 1
         while p_auto < n and block_ids[p_auto] < sig_slot + auto_min_slot:
             p_auto += 1
-        eff_auto = max(min(n, i + AUTO_BOT_MIN_TRADE_OFFSET), p_auto)
+        eff_auto = max(min(n, i + auto_min_trade_offset), p_auto)
         if eff_auto >= n and p_auto < n:
             eff_auto = p_auto
         if eff_auto < n:
@@ -128,42 +134,10 @@ def _simulate_unified_causal_exit(
     return float(prices[-1])
 
 
-def build_master3_entry_ev_matrix(
-    trades_df: pl.DataFrame,
-    output_path: str | Path | None = None,
-) -> pl.DataFrame:
-    """Build Master Table 3: Curve Progress (10% buckets) x Above-VWAP x Dual-Latency Entry EV Matrix."""
-    inner_df = (
-        trades_df.filter((~pl.col("is_outer_pool")) & pl.col("is_valid_swap"))
-        if {"is_outer_pool", "is_valid_swap"}.issubset(trades_df.columns)
-        else trades_df
-    )
-    swaps = inner_df.filter(
-        pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
-        & (pl.col("price_sol_per_m") > 0)
-    ).sort(["token_id", "tx_idx"])
-
-    schema_cols = [
-        "exec_mode",
-        "curve_bucket",
-        "above_live_vwap",
-        "signal_count",
-        "unique_tokens",
-        "grad_win_rate",
-        "median_slippage_pct",
-        "median_max_upside_pct",
-        "median_net_ev_pct",
-        "mean_net_ev_pct",
-        "ev_sharpe_proxy",
-    ]
-    if swaps.height == 0:
-        empty = pl.DataFrame({c: [] for c in schema_cols})
-        if output_path is not None:
-            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-            empty.write_parquet(output_path, compression="zstd")
-        return empty
-
-    round_trip_fee = 2.0 * PUMPFUN_SWAP_FEE_RATE
+def _eval_master3_chunk(
+    args: Tuple[List[pl.DataFrame], str, float]
+) -> Tuple[List[str], List[str], List[bool], List[str], List[int], List[float], List[float], List[float]]:
+    parts_chunk, chain, round_trip_fee = args
     col_exec_mode: List[str] = []
     col_curve_bucket: List[str] = []
     col_above_vwap: List[bool] = []
@@ -173,7 +147,7 @@ def build_master3_entry_ev_matrix(
     col_upside: List[float] = []
     col_net_ev: List[float] = []
 
-    for part in swaps.partition_by("token_id", maintain_order=True):
+    for part in parts_chunk:
         n = part.height
         if n < 4:
             continue
@@ -186,12 +160,11 @@ def build_master3_entry_ev_matrix(
         curve_pcts = part["curve_pct"].to_numpy()
         ttypes = part["trade_type"].to_numpy()
 
-        # Suffix maximum price within INNER POOL ONLY for post-entry max upside
         suffix_max = np.maximum.accumulate(prices[::-1])[::-1]
+        auto_fill, auto_idx, man_fill, man_idx = compute_delayed_fill_prices_for_token(
+            block_ids, prices, chain=chain
+        )
 
-        auto_fill, auto_idx, man_fill, man_idx = compute_delayed_fill_prices_for_token(block_ids, prices)
-
-        # Evaluate buy signals (evenly stride if a single mega-token has >250 buys to cap RAM/dominance)
         buy_indices = np.flatnonzero(ttypes[: n - 1] == TRADE_TYPE_BUY)
         if len(buy_indices) > 250:
             step = max(1, len(buy_indices) // 250)
@@ -235,6 +208,92 @@ def build_master3_entry_ev_matrix(
                 col_slip.append(slip_pct)
                 col_upside.append(max_upside_pct)
                 col_net_ev.append(net_ev_pct)
+
+    return (
+        col_exec_mode,
+        col_curve_bucket,
+        col_above_vwap,
+        col_token_id,
+        col_is_grad,
+        col_slip,
+        col_upside,
+        col_net_ev,
+    )
+
+
+def build_master3_entry_ev_matrix(
+    trades_df: pl.DataFrame,
+    output_path: str | Path | None = None,
+    chain: str = "sol",
+    max_workers: int | None = None,
+) -> pl.DataFrame:
+    """Build Master Table 3: Curve Progress (10% buckets) x Above-VWAP x Dual-Latency Entry EV Matrix."""
+    cfg = get_chain_config(chain)
+    inner_df = (
+        trades_df.filter((~pl.col("is_outer_pool")) & pl.col("is_valid_swap"))
+        if {"is_outer_pool", "is_valid_swap"}.issubset(trades_df.columns)
+        else trades_df
+    )
+    swaps = inner_df.filter(
+        pl.col("trade_type").is_in([TRADE_TYPE_BUY, TRADE_TYPE_SELL])
+        & (pl.col("price_sol_per_m") > 0)
+    ).sort(["token_id", "tx_idx"])
+
+    schema_cols = [
+        "exec_mode",
+        "curve_bucket",
+        "above_live_vwap",
+        "signal_count",
+        "unique_tokens",
+        "grad_win_rate",
+        "median_slippage_pct",
+        "median_max_upside_pct",
+        "median_net_ev_pct",
+        "mean_net_ev_pct",
+        "ev_sharpe_proxy",
+    ]
+    if swaps.height == 0:
+        empty = pl.DataFrame({c: [] for c in schema_cols})
+        if output_path is not None:
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            empty.write_parquet(output_path, compression="zstd")
+        return empty
+
+    round_trip_fee = 2.0 * cfg.swap_fee_rate
+    parts = swaps.select(
+        ["token_id", "is_graduated", "block_id", "price_sol_per_m", "live_vwap_sol_per_m", "curve_pct", "trade_type"]
+    ).partition_by("token_id", maintain_order=True)
+
+    workers = max_workers or min(12, max(1, os.cpu_count() or 1))
+    if workers > 1 and len(parts) >= 200:
+        n_chunks = min(len(parts), workers * 2)
+        chunk_sz = (len(parts) + n_chunks - 1) // n_chunks
+        tasks = [
+            (parts[idx : idx + chunk_sz], cfg.chain, round_trip_fee)
+            for idx in range(0, len(parts), chunk_sz)
+        ]
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            chunk_results = list(pool.map(_eval_master3_chunk, tasks))
+    else:
+        chunk_results = [_eval_master3_chunk((parts, cfg.chain, round_trip_fee))]
+
+    col_exec_mode: List[str] = []
+    col_curve_bucket: List[str] = []
+    col_above_vwap: List[bool] = []
+    col_token_id: List[str] = []
+    col_is_grad: List[int] = []
+    col_slip: List[float] = []
+    col_upside: List[float] = []
+    col_net_ev: List[float] = []
+    for res in chunk_results:
+        col_exec_mode.extend(res[0])
+        col_curve_bucket.extend(res[1])
+        col_above_vwap.extend(res[2])
+        col_token_id.extend(res[3])
+        col_is_grad.extend(res[4])
+        col_slip.extend(res[5])
+        col_upside.extend(res[6])
+        col_net_ev.extend(res[7])
 
     if not col_exec_mode:
         empty = pl.DataFrame({c: [] for c in schema_cols})

@@ -15,8 +15,10 @@ Why Master Table 5 exists:
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import heapq
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
@@ -25,6 +27,8 @@ import numpy as np
 import polars as pl
 
 from src.config import (
+    BSC_KNOWN_LAUNCHPAD_CONTRACTS,
+    BSC_ZERO_AND_DEAD_ADDRESSES,
     KNOWN_MIGRATION_AUTHORITIES,
     KNOWN_NON_MIGRATION_RECEIVERS,
     STANDARD_MINT_SUPPLY_UI,
@@ -32,6 +36,7 @@ from src.config import (
     TRADE_TYPE_GRAD_OR_TRANSFER,
     TRADE_TYPE_SELL,
     assert_no_leakage_columns,
+    get_chain_config,
 )
 
 MASTER5_SCHEMA: Dict[str, pl.DataType] = {
@@ -73,14 +78,16 @@ def _compute_wallet_total_tokens(inner_df: pl.DataFrame) -> Dict[str, int]:
     )
 
 
-def _extract_genesis_token_telemetry(
-    inner_df: pl.DataFrame,
-    wallet_total_tokens: Dict[str, int],
-    max_public_bot_tokens: int = 40,
+def _extract_telemetry_chunk(
+    args: Tuple[List[pl.DataFrame], Dict[str, int], int, str]
 ) -> List[Dict[str, Any]]:
-    """Extract per-token Slot 0-2 bridge bundlers, SPL dumpers, and Grad-vs-Rug behavioral telemetry."""
+    parts_chunk, wallet_total_tokens, max_public_bot_tokens, chain = args
+    cfg = get_chain_config(chain)
+    is_bsc = cfg.chain == "bsc"
+    min_buy_coin = cfg.insider_min_buy_coin
+    min_sell_coin = cfg.insider_min_sell_coin
     records: List[Dict[str, Any]] = []
-    for part in inner_df.partition_by("token_id", maintain_order=True):
+    for part in parts_chunk:
         tid = str(part["token_id"][0])
         has_mint = bool(part["has_genesis_mint"][0])
         dev_w = str(part["dev_wallet"][0] or "")
@@ -135,6 +142,27 @@ def _extract_genesis_token_telemetry(
             soff = int(bids[k] - start_slot)
 
             if tt == TRADE_TYPE_GRAD_OR_TRANSFER:
+                if is_bsc:
+                    # On BSC, ignore tax/fee transfers to the token contract itself, dead/zero, or launchpad contracts
+                    is_non_disp_bsc = (
+                        rcv == tid
+                        or rcv in BSC_ZERO_AND_DEAD_ADDRESSES
+                        or rcv in BSC_KNOWN_LAUNCHPAD_CONTRACTS
+                        or w in BSC_KNOWN_LAUNCHPAD_CONTRACTS
+                    )
+                    if not is_non_disp_bsc and tok >= 1_000_000.0:
+                        spl_disp_cnt += 1
+                        if (
+                            has_mint
+                            and dev_w
+                            and dev_w != "UNKNOWN_DEV"
+                            and w == dev_w
+                            and rcv
+                            and rcv != dev_w
+                            and wallet_total_tokens.get(rcv, 0) <= max_public_bot_tokens
+                        ):
+                            spl_bridges.add(rcv)
+                    continue
                 is_mig = (w in KNOWN_MIGRATION_AUTHORITIES) or (
                     tok >= 50_000_000.0 and rcv not in KNOWN_NON_MIGRATION_RECEIVERS
                 )
@@ -165,13 +193,13 @@ def _extract_genesis_token_telemetry(
                 sw_sol_30s.append(sol)
                 sw_mev_30s.append(bool(mevs[k]))
 
-            # Only genesis-complete pools (`has_mint == True`) can reliably attribute Slot 0-2 bundles & zero-buy dumps
+            # Only genesis-complete pools (`has_mint == True`) can reliably attribute Slot/Block 0-2 bundles & zero-buy dumps
             is_s01_ins = has_mint and (
                 (w == dev_w)
                 or (
                     soff <= 2
                     and not mevs[k]
-                    and sol >= 0.15
+                    and sol >= min_buy_coin
                     and wallet_total_tokens.get(w, 0) <= max_public_bot_tokens
                 )
             )
@@ -191,7 +219,7 @@ def _extract_genesis_token_telemetry(
                 is_zbd = (
                     has_mint
                     and ws_tok[w] > wb_tok.get(w, 0.0) * 1.10 + 1_500_000.0
-                    and sol >= 0.15
+                    and sol >= min_buy_coin
                     and wallet_total_tokens.get(w, 0) <= max_public_bot_tokens
                 )
                 if is_zbd:
@@ -205,11 +233,11 @@ def _extract_genesis_token_telemetry(
                     ins_sell_sol += sol
                     if (bt - t0) <= 15:
                         s01_sold_15s_tok += sd
-                    if first_ins_sell_sec is None and sol >= 0.25:
+                    if first_ins_sell_sec is None and sol >= min_sell_coin:
                         first_ins_sell_sec = float(max(0, bt - t0))
                 elif is_zbd:
                     ins_sell_sol += sol
-                    if first_ins_sell_sec is None and sol >= 0.25:
+                    if first_ins_sell_sec is None and sol >= min_sell_coin:
                         first_ins_sell_sec = float(max(0, bt - t0))
 
         peak_u10_30s = 0
@@ -257,12 +285,57 @@ def _extract_genesis_token_telemetry(
     return records
 
 
+def _extract_genesis_token_telemetry(
+    inner_df: pl.DataFrame,
+    wallet_total_tokens: Dict[str, int],
+    max_public_bot_tokens: int = 40,
+    chain: str = "sol",
+    max_workers: int | None = None,
+) -> List[Dict[str, Any]]:
+    """Extract per-token Slot/Block 0-2 bridge bundlers, transfer dumpers, and Grad-vs-Rug telemetry in parallel."""
+    cols = [
+        "token_id",
+        "has_genesis_mint",
+        "dev_wallet",
+        "is_graduated",
+        "start_time",
+        "trade_type",
+        "block_id",
+        "block_time",
+        "sol_amount",
+        "token_amount",
+        "is_mev_bot",
+        "trader_wallet",
+        "receiver",
+    ]
+    if "is_valid_swap" in inner_df.columns:
+        cols.append("is_valid_swap")
+    parts = inner_df.select(cols).partition_by("token_id", maintain_order=True)
+    workers = max_workers or min(12, max(1, os.cpu_count() or 1))
+    if workers > 1 and len(parts) >= 200:
+        # Filter wallet_total_tokens to only wallets > max_public_bot_tokens to keep IPC tiny!
+        heavy_wallets = {w: c for w, c in wallet_total_tokens.items() if c > max_public_bot_tokens}
+        n_chunks = min(len(parts), workers * 2)
+        chunk_sz = (len(parts) + n_chunks - 1) // n_chunks
+        tasks = [
+            (parts[idx : idx + chunk_sz], heavy_wallets, max_public_bot_tokens, chain)
+            for idx in range(0, len(parts), chunk_sz)
+        ]
+        out: List[Dict[str, Any]] = []
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for chunk_recs in pool.map(_extract_telemetry_chunk, tasks):
+                out.extend(chunk_recs)
+        return out
+    return _extract_telemetry_chunk((parts, wallet_total_tokens, max_public_bot_tokens, chain))
+
+
 def _classify_syndicate(
     total_launches: int,
     graduated_count: int,
     grad_rate: float,
     total_insider_net_sol: float,
     spl_disp_rate: float,
+    blacklist_net_profit_threshold: float = 2.0,
 ) -> Tuple[str, str]:
     """Classify multi-burner syndicate into actionable Blacklist / Conditional MM Whitelist / Graylist."""
     if graduated_count >= 2 and (
@@ -274,7 +347,7 @@ def _classify_syndicate(
         )
     if (
         (total_launches >= 3 and grad_rate <= 0.035)
-        or (graduated_count == 0 and total_insider_net_sol >= 2.0)
+        or (graduated_count == 0 and total_insider_net_sol >= blacklist_net_profit_threshold)
         or (spl_disp_rate >= 0.70 and grad_rate < 0.05)
     ):
         return (
@@ -294,12 +367,16 @@ def build_master5_burner_syndicates(
     max_bundler_dev_degree: int = 30,
     max_spl_dev_degree: int = 25,
     min_bundler_exclusivity: float = 0.75,
+    chain: str = "sol",
 ) -> Tuple[pl.DataFrame, Dict[str, Any]]:
     """Build Master Table 5 (`master_5_burner_syndicate_registry.parquet`) & O(1) JSON Watchlist."""
+    cfg = get_chain_config(chain)
     if trades_df.height == 0:
         empty_df = _empty_master5_df()
         empty_wl: Dict[str, Any] = {
             "schema_version": "2.1.0",
+            "chain": cfg.chain,
+            "coin_symbol": cfg.coin_symbol,
             "summary": {
                 "total_syndicates": 0,
                 "indexed_wallets": 0,
@@ -329,7 +406,9 @@ def build_master5_burner_syndicates(
     ).sort(["token_id", "tx_idx"])
 
     w_all_toks = _compute_wallet_total_tokens(inner_df)
-    tok_records = _extract_genesis_token_telemetry(inner_df, w_all_toks, max_public_bot_tokens=40)
+    tok_records = _extract_genesis_token_telemetry(
+        inner_df, w_all_toks, max_public_bot_tokens=40, chain=cfg.chain
+    )
 
     bnd_to_devs: Dict[str, Set[str]] = {}
     bnd_to_toks: Dict[str, Set[str]] = {}
@@ -406,7 +485,8 @@ def build_master5_burner_syndicates(
         tot_g = len(grad_recs)
         grad_rate = tot_g / max(1, tot_l)
         tot_net_sol = sum(float(r["insider_net_sol"]) for r in comp_recs)
-        ins_win_rate = sum(1 for r in comp_recs if float(r["insider_net_sol"]) > 0.05) / max(1, tot_l)
+        ins_win_thr = 0.01 if cfg.chain == "bsc" else 0.05
+        ins_win_rate = sum(1 for r in comp_recs if float(r["insider_net_sol"]) > ins_win_thr) / max(1, tot_l)
         spl_rate = sum(1 for r in comp_recs if r["has_spl_dispersion"]) / max(1, tot_l)
 
         grad_sell_secs = [float(r["first_ins_sell_sec"]) for r in grad_recs]
@@ -429,6 +509,7 @@ def build_master5_burner_syndicates(
             grad_rate=grad_rate,
             total_insider_net_sol=tot_net_sol,
             spl_disp_rate=spl_rate,
+            blacklist_net_profit_threshold=cfg.blacklist_net_profit_coin,
         )
 
         raw_components.append(
@@ -565,15 +646,18 @@ def build_master5_burner_syndicates(
 
     watchlist_payload: Dict[str, Any] = {
         "schema_version": "2.1.0",
+        "chain": cfg.chain,
+        "coin_symbol": cfg.coin_symbol,
         "description": (
-            "Real-time O(1) Burner-Dev & Bridge-Wallet Lookup Table. "
-            "Unmasks fresh 1-time burner dev_wallets (prior_launches == 0) in Slot 0-2 via exclusive "
-            "private bundler bridges and SPL white-wallet dumpers."
+            f"Real-time O(1) Burner-Dev & Bridge-Wallet Lookup Table ({cfg.chain_display_name}). "
+            "Unmasks fresh 1-time burner dev_wallets (prior_launches == 0) in Slot/Block 0-2 via exclusive "
+            "private bundler bridges and transfer white-wallet dumpers."
         ),
         "realtime_detection_protocol": {
             "step_1_slot0_2_bridge_scan": (
-                "On genesis + Slot 0..2 swaps/transfers, look up dev_wallet, every non-MEV Slot 0..2 buyer "
-                "(>=0.15 SOL), and every SPL transfer receiver in `wallet_lookup` -> [syndicate_id, role, tag]."
+                f"On genesis + Slot/Block 0..2 swaps/transfers, look up dev_wallet, every non-MEV early buyer "
+                f"(>={cfg.insider_min_buy_coin} {cfg.coin_symbol}), and every token transfer receiver in "
+                "`wallet_lookup` -> [syndicate_id, role, tag]."
             ),
             "step_2_blacklist_instant_block": (
                 "If tag == 'BLACKLIST_BURNER_RUG_EMPIRE', abort entry immediately (0ms). These syndicates "
@@ -630,6 +714,7 @@ def compute_oos_burner_empire_bridges_by_token(
     min_prior_launches: int = 3,
     max_grad_rate: float = 0.04,
     min_exclusivity: float = 0.75,
+    chain: str = "sol",
 ) -> Dict[str, Set[str]]:
     """Compute strictly causal Out-Of-Sample `BLACKLIST_BURNER_RUG_EMPIRE` bridge wallets per token.
 
@@ -647,7 +732,9 @@ def compute_oos_burner_empire_bridges_by_token(
     ).sort(["token_id", "tx_idx"])
 
     w_all_toks = _compute_wallet_total_tokens(inner_df)
-    tok_records = _extract_genesis_token_telemetry(inner_df, w_all_toks, max_public_bot_tokens=400)
+    tok_records = _extract_genesis_token_telemetry(
+        inner_df, w_all_toks, max_public_bot_tokens=400, chain=chain
+    )
     if not tok_records:
         return {}
 

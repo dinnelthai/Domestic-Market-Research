@@ -28,7 +28,7 @@ import polars as pl
 import seaborn as sns
 
 from src.alpha_discovery import run_alpha_discovery
-from src.config import StoragePaths
+from src.config import StoragePaths, get_chain_config
 from src.etl_parquet import convert_json_dir_to_parquet, extract_archive_to_nvme
 from src.master1_cabal_graph import build_master1_cabal_tags
 from src.master2_script_purity import build_master2_script_purity
@@ -121,6 +121,7 @@ def _save_stage01_chart(
     token_overview: pl.DataFrame,
     baseline_report: Dict[str, Any],
     out_path: Path,
+    coin_symbol: str = "SOL",
 ) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
     pdf_ov = token_overview.to_pandas()
@@ -133,8 +134,8 @@ def _save_stage01_chart(
             ax=axes[0],
             palette="viridis",
         )
-    axes[0].set_title("Gross Inner-Pool Buy SOL Distribution by Graduation")
-    axes[0].set_xlabel("Gross Buy Volume (SOL)")
+    axes[0].set_title(f"Gross Inner-Pool Buy {coin_symbol} Distribution by Graduation")
+    axes[0].set_xlabel(f"Gross Buy Volume ({coin_symbol})")
 
     top_feats = baseline_report.get("top_features", [])
     if top_feats:
@@ -160,6 +161,7 @@ def _save_dashboard_chart(
     m4_exit_df: pl.DataFrame,
     m4_cook_df: pl.DataFrame,
     out_path: Path,
+    coin_symbol: str = "SOL",
 ) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(16, 11))
 
@@ -221,7 +223,7 @@ def _save_dashboard_chart(
             ax=axes[1, 1],
             palette="viridis",
         )
-        axes[1, 1].set_title("Master 4B: Cook First-5-Slot Ignition SOL vs Retail Leverage")
+        axes[1, 1].set_title(f"Master 4B: Cook First-5-Block Ignition {coin_symbol} vs Retail Leverage")
 
     plt.tight_layout()
     fig.savefig(out_path, dpi=160)
@@ -234,10 +236,13 @@ def _build_overnight_summary_md(manifest: Dict[str, Any]) -> str:
     m2 = manifest["master2"]
     pb = manifest["playbooks"]
     timings = manifest["timings_sec"]
+    chain_display = manifest.get("chain_display_name", "Solana")
+    dashboard_file = manifest.get("dashboard_filename", "solana_inner_pool_quant_dashboard.png")
 
     lines = [
-        f"# Solana 内盘全自动隔夜批处理报告 (`{manifest['run_id']}`)",
+        f"# {chain_display} 内盘全自动隔夜批处理报告 (`{manifest['run_id']}`)",
         "",
+        f"- **链 / 计价资产**：`{manifest.get('chain', 'sol').upper()}` (`{manifest.get('coin_symbol', 'SOL')}`)",
         f"- **完成时间 (UTC)**：{manifest['completed_at_utc']}",
         f"- **计算设备**：`{manifest['device']}`",
         f"- **总耗时**：`{timings['total']:.1f}s`（ETL `{timings['stage01_etl']:.1f}s` / 母表 `{timings['stage02_masters']:.1f}s` / 战法 `{timings['stage03_playbooks']:.1f}s`）",
@@ -245,15 +250,34 @@ def _build_overnight_summary_md(manifest: Dict[str, Any]) -> str:
         "## 1. 数据集全景",
         f"- 去重后代币数：**{stats['unique_tokens']}**（毕业 **{stats['graduated_tokens']}** / 未毕业 **{stats['ungraduated_tokens']}**）",
         f"- 清洗后总事件数：**{stats['total_events']:,}**（纯内盘 **{stats['inner_events']:,}** / 毕业后外盘隔离 **{stats['outer_events']:,}**）",
-        f"- 早期防泄露基线：`{manifest['baseline'].get('model_backend')}` | CV AUC = `{manifest['baseline'].get('cv_auc')}`",
-        "",
-        "## 2. 五大母表摘要",
-        f"- **母表 1（跨币非标 Gas 庄家团伙）**：识别 **{m1['cabal_clusters']}** 个团伙，覆盖 **{m1['cabal_wallets']}** 个钱包",
-        f"- **母表 2（真换手纯度）**：中位数纯度分 **{m2['median_purity_score']:.2f}**，中位数同区块对倒率 **{m2['median_wash_ratio']:.3f}**",
-        f"- **母表 5（换壳烧录 Dev & 私有桥接号图谱）**：识破 **{manifest.get('master5', {}).get('total_syndicates', 0)}** 个换壳集团（黑名单集团 **{manifest.get('master5', {}).get('blacklist_syndicates', 0)}** 个 / 高胜率做市白名单集团 **{manifest.get('master5', {}).get('conditional_mm_syndicates', 0)}** 个），入库监控钱包 **{manifest.get('master5', {}).get('indexed_wallets', 0)}** 个",
-        "",
-        "## 3. 三段式双延迟战法结论",
+        f"- 早期防泄露基线：`{manifest['baseline'].get('model_backend', 'LightGBM/RF')}` | CV AUC = `{manifest['baseline'].get('cv_auc')}`",
     ]
+    lp_bd = stats.get("launchpad_breakdown")
+    if lp_bd:
+        lines.extend(
+            [
+                "",
+                "### 内盘发射台分布 (`Launchpad Breakdown`)",
+                "| 发射台 | 币数 | 毕业数 | 毕业率 | 总事件数 |",
+                "| :--- | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for lp_k, lp_v in lp_bd.items():
+            lines.append(
+                f"| `{lp_k}` | {lp_v['unique_tokens']} | {lp_v['graduated_tokens']} | "
+                f"`{lp_v['grad_rate']*100:.2f}%` | {lp_v['total_events']:,} |"
+            )
+    lines.extend(
+        [
+            "",
+            "## 2. 五大母表摘要",
+            f"- **母表 1（跨币同块精准 Gas 庄家团伙）**：识别 **{m1['cabal_clusters']}** 个团伙，覆盖 **{m1['cabal_wallets']}** 个钱包",
+            f"- **母表 2（真换手纯度）**：中位数纯度分 **{m2['median_purity_score']:.2f}**，中位数同区块对倒率 **{m2['median_wash_ratio']:.3f}**",
+            f"- **母表 5（换壳烧录 Dev & 私有桥接号图谱）**：识破 **{manifest.get('master5', {}).get('total_syndicates', 0)}** 个换壳集团（黑名单集团 **{manifest.get('master5', {}).get('blacklist_syndicates', 0)}** 个 / 高胜率做市白名单集团 **{manifest.get('master5', {}).get('conditional_mm_syndicates', 0)}** 个），入库监控钱包 **{manifest.get('master5', {}).get('indexed_wallets', 0)}** 个",
+            "",
+            "## 3. 三段式双延迟战法结论",
+        ]
+    )
     for key, block in pb.items():
         if key.startswith("playbook_") and isinstance(block, dict):
             lines.append(f"### `{key}`")
@@ -291,7 +315,7 @@ def _build_overnight_summary_md(manifest: Dict[str, Any]) -> str:
             "- `playbook_outputs/discovered_patterns.json`",
             "- `playbook_outputs/discovery_report.md`",
             "- `playbook_outputs/stage01_etl_and_lgbm_baseline.png`",
-            "- `playbook_outputs/solana_inner_pool_quant_dashboard.png`",
+            f"- `playbook_outputs/{dashboard_file}`",
             "- `playbook_outputs/run_manifest.json`",
         ]
     )
@@ -304,11 +328,14 @@ def run_full_pipeline(
     epochs: int = 30,
     files_per_shard: int = 50,
     run_id: str | None = None,
+    chain: str = "sol",
+    skip_etl: bool = False,
 ) -> Dict[str, Any]:
-    """Execute Stage 01 -> 02 -> 03 end-to-end headlessly and return the run manifest."""
+    """Execute Stage 01 -> 02 -> 03 end-to-end headlessly for Solana or BSC and return the run manifest."""
+    cfg = get_chain_config(chain)
     t_start = time.time()
     resolved_run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    paths = StoragePaths.resolve(base_dir=data_root)
+    paths = StoragePaths.resolve(base_dir=data_root, chain=cfg.chain)
     paths.ensure_dirs()
     logger = _setup_logger(paths.playbook_outputs_dir / "pipeline.log")
 
@@ -319,25 +346,49 @@ def run_full_pipeline(
     except Exception:
         device_name = "CPU"
 
-    logger.info("=== Overnight Unattended Pipeline Start | run_id=%s | device=%s ===", resolved_run_id, device_name)
+    logger.info(
+        "=== Overnight Unattended Pipeline Start | chain=%s (%s) | run_id=%s | device=%s | skip_etl=%s ===",
+        cfg.chain,
+        cfg.coin_symbol,
+        resolved_run_id,
+        device_name,
+        skip_etl,
+    )
     logger.info("Storage base_dir=%s", paths.base_dir)
 
     # ---------------- Stage 01: ETL & Baseline ----------------
     t0 = time.time()
-    raw_dir = _prepare_raw_json_dir(paths, Path(raw_input) if raw_input else None, logger)
-    # Clear stale shards before rewriting to avoid mixing runs
-    for old_shard in paths.parquet_clean_dir.glob("trades_part_*.parquet"):
-        old_shard.unlink()
-
-    trades_df = convert_json_dir_to_parquet(
-        raw_json_dir=raw_dir,
-        parquet_out_dir=paths.parquet_clean_dir,
-        files_per_shard=files_per_shard,
+    existing_shards = sorted(paths.parquet_clean_dir.glob("trades_part_*.parquet"))
+    has_raw_candidate = (
+        raw_input is not None
+        or ((paths.base_dir / "raw_inbox").exists() and any((paths.base_dir / "raw_inbox").glob("*.json")) or any((paths.base_dir / "raw_inbox").glob("*.zip")))
+        or paths.raw_archive_path.exists()
     )
+    use_precleaned_parquet = skip_etl or (bool(existing_shards) and not has_raw_candidate)
+    if use_precleaned_parquet:
+        if not existing_shards:
+            raise FileNotFoundError(
+                f"skip_etl=True but no parquet shards found in {paths.parquet_clean_dir}"
+            )
+        logger.info("Loading %d pre-cleaned ZSTD Parquet shard(s) directly from %s ...", len(existing_shards), paths.parquet_clean_dir)
+        trades_df = pl.read_parquet(str(paths.parquet_clean_dir / "trades_part_*.parquet"))
+    else:
+        raw_dir = _prepare_raw_json_dir(paths, Path(raw_input) if raw_input else None, logger)
+        # Clear stale shards before rewriting to avoid mixing runs
+        for old_shard in existing_shards:
+            old_shard.unlink()
+
+        trades_df = convert_json_dir_to_parquet(
+            raw_json_dir=raw_dir,
+            parquet_out_dir=paths.parquet_clean_dir,
+            files_per_shard=files_per_shard,
+            chain=cfg.chain,
+        )
     assert "launch_time" not in trades_df.columns, "FATAL: launch_time leaked!"
 
     token_overview = trades_df.group_by("token_id").agg(
         [
+            pl.col("launchpad").first().alias("launchpad") if "launchpad" in trades_df.columns else pl.lit("pumpfun").alias("launchpad"),
             pl.col("is_graduated").max().alias("is_graduated"),
             pl.col("has_genesis_mint").first().alias("has_genesis_mint"),
             pl.len().alias("total_events"),
@@ -347,7 +398,7 @@ def run_full_pipeline(
             .then(pl.col("sol_amount"))
             .otherwise(0.0)
             .sum()
-            .round(2)
+            .round(4)
             .alias("gross_buy_sol"),
             pl.col("curve_pct").max().round(2).alias("peak_curve_pct"),
             pl.col("elapsed_sec").max().alias("duration_sec"),
@@ -358,6 +409,7 @@ def run_full_pipeline(
         token_overview,
         baseline_report,
         paths.playbook_outputs_dir / "stage01_etl_and_lgbm_baseline.png",
+        coin_symbol=cfg.coin_symbol,
     )
     t_stage01 = time.time() - t0
     logger.info(
@@ -368,30 +420,35 @@ def run_full_pipeline(
         baseline_report.get("cv_auc"),
     )
 
-    # ---------------- Stage 02: Master Tables 1-4 ----------------
+    # ---------------- Stage 02: Master Tables 1-5 ----------------
     t1 = time.time()
     m1_df = build_master1_cabal_tags(
         trades_df,
         output_path=paths.master_tables_dir / "master_1_wallet_cabal_tags.parquet",
+        chain=cfg.chain,
     )
     m2_df = build_master2_script_purity(
         trades_df,
         master1_df=m1_df,
         output_path=paths.master_tables_dir / "master_2_token_script_purity.parquet",
         epochs=epochs,
+        chain=cfg.chain,
     )
     m3_df = build_master3_entry_ev_matrix(
         trades_df,
         output_path=paths.master_tables_dir / "master_3_entry_ev_matrix.parquet",
+        chain=cfg.chain,
     )
     m4_exit_df, m4_cook_df = build_master4_all(
         trades_df,
         master_tables_dir=paths.master_tables_dir,
+        chain=cfg.chain,
     )
     m5_df, m5_watchlist = build_master5_burner_syndicates(
         trades_df,
         output_parquet_path=paths.master_tables_dir / "master_5_burner_syndicate_registry.parquet",
         watchlist_json_path=paths.playbook_outputs_dir / "burner_syndicate_watchlist.json",
+        chain=cfg.chain,
     )
     t_stage02 = time.time() - t1
     logger.info(
@@ -413,17 +470,20 @@ def run_full_pipeline(
         master2_df=m2_df,
         master5_df=m5_df,
         output_dir=paths.playbook_outputs_dir,
+        chain=cfg.chain,
     )
     discovery_results = run_alpha_discovery(
         trades_df=trades_df,
         output_dir=paths.playbook_outputs_dir,
+        chain=cfg.chain,
     )
     _save_dashboard_chart(
         m2_df=m2_df,
         m3_df=m3_df,
         m4_exit_df=m4_exit_df,
         m4_cook_df=m4_cook_df,
-        out_path=paths.playbook_outputs_dir / "solana_inner_pool_quant_dashboard.png",
+        out_path=paths.playbook_outputs_dir / cfg.dashboard_filename,
+        coin_symbol=cfg.coin_symbol,
     )
     t_stage03 = time.time() - t2
     t_total = time.time() - t_start
@@ -432,8 +492,35 @@ def run_full_pipeline(
     grad_tokens = int(token_overview["is_graduated"].sum()) if token_overview.height > 0 else 0
     unique_tokens = int(token_overview.height)
 
+    lp_breakdown: Dict[str, Dict[str, Any]] = {}
+    if token_overview.height > 0 and "launchpad" in token_overview.columns:
+        lp_agg = (
+            token_overview.group_by("launchpad")
+            .agg(
+                [
+                    pl.len().alias("unique_tokens"),
+                    pl.col("is_graduated").sum().alias("graduated_tokens"),
+                    pl.col("total_events").sum().alias("total_events"),
+                ]
+            )
+            .sort("unique_tokens", descending=True)
+        )
+        for r in lp_agg.iter_rows(named=True):
+            ut = int(r["unique_tokens"])
+            gt = int(r["graduated_tokens"])
+            lp_breakdown[str(r["launchpad"])] = {
+                "unique_tokens": ut,
+                "graduated_tokens": gt,
+                "grad_rate": round(gt / max(1, ut), 4),
+                "total_events": int(r["total_events"]),
+            }
+
     manifest: Dict[str, Any] = {
         "run_id": resolved_run_id,
+        "chain": cfg.chain,
+        "chain_display_name": cfg.chain_display_name,
+        "coin_symbol": cfg.coin_symbol,
+        "dashboard_filename": cfg.dashboard_filename,
         "status": "SUCCESS",
         "completed_at_utc": datetime.now(timezone.utc).isoformat(),
         "device": device_name,
@@ -451,6 +538,7 @@ def run_full_pipeline(
             "total_events": int(trades_df.height),
             "inner_events": int(trades_df.height - outer_events),
             "outer_events": outer_events,
+            "launchpad_breakdown": lp_breakdown,
         },
         "baseline": baseline_report,
         "master1": {
@@ -478,13 +566,15 @@ def run_full_pipeline(
 
 def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run Solana inner-pool full quant pipeline (Stage 01 -> 02 -> 03) headlessly."
+        description="Run Solana / BSC inner-pool full quant pipeline (Stage 01 -> 02 -> 03) headlessly."
     )
+    parser.add_argument("--chain", type=str, default="sol", choices=["sol", "bsc"], help="Target blockchain ('sol' or 'bsc').")
     parser.add_argument("--data-root", type=str, default=None, help="Base working directory for outputs.")
     parser.add_argument("--raw-input", type=str, default=None, help="Directory of raw JSON/ZIP files or single .zip path.")
     parser.add_argument("--epochs", type=int, default=30, help="PyTorch ScriptFingerprintTransformer epochs.")
     parser.add_argument("--files-per-shard", type=int, default=50, help="JSON files per ZSTD Parquet shard.")
     parser.add_argument("--run-id", type=str, default=None, help="Optional custom run identifier.")
+    parser.add_argument("--skip-etl", action="store_true", help="Reuse existing parquet_clean/ shards without re-running JSON ETL.")
     return parser.parse_args(argv)
 
 
@@ -496,6 +586,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         epochs=args.epochs,
         files_per_shard=args.files_per_shard,
         run_id=args.run_id,
+        chain=args.chain,
+        skip_etl=args.skip_etl,
     )
 
 

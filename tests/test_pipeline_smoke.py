@@ -400,15 +400,22 @@ def test_colab_notebooks_valid_structure() -> None:
             f"First code cell in {rel_path} must include git clone / pull sync logic"
         )
 
-    # Zero-popup unattended overnight notebook must use pure official Google Drive API v3
-    nb00_path = repo_root / "notebooks/00_All_In_One_Unattended_Pipeline.ipynb"
-    assert nb00_path.exists(), "Missing 0-popup unattended Colab notebook"
-    nb00 = nbformat.read(nb00_path, as_version=4)
-    nb00_code = "\n".join(c.source for c in nb00.cells if c.cell_type == "code")
-    assert "drive.mount" not in nb00_code, "Unattended notebook must not call interactive drive.mount"
-    assert "rclone" not in nb00_code.lower(), "Unattended notebook must not reference rclone"
-    assert "curl " not in nb00_code.lower(), "Unattended notebook must not run curl|bash"
-    assert "DriveSyncClient" in nb00_code and "run_full_pipeline" in nb00_code
+    # Unattended overnight notebooks (SOL & BSC) must use pure official Google Drive API v3 (with optional mount fallback)
+    for rel_unattended, expected_chain_hint in (
+        ("notebooks/00_All_In_One_Unattended_Pipeline.ipynb", "sol_meme_data"),
+        ("notebooks/00_BSC_All_In_One_Unattended_Pipeline.ipynb", "bsc_meme_data"),
+    ):
+        nb00_path = repo_root / rel_unattended
+        assert nb00_path.exists(), f"Missing unattended Colab notebook: {rel_unattended}"
+        nb00 = nbformat.read(nb00_path, as_version=4)
+        nb00_code = "\n".join(c.source for c in nb00.cells if c.cell_type == "code")
+        assert "rclone" not in nb00_code.lower(), f"{rel_unattended} must not reference rclone"
+        assert "curl " not in nb00_code.lower(), f"{rel_unattended} must not run curl|bash"
+        assert "DriveSyncClient" in nb00_code and "run_full_pipeline" in nb00_code
+        assert expected_chain_hint in nb00_code
+        if "BSC" in rel_unattended:
+            assert "CHAIN = 'bsc'" in nb00_code
+            assert "chain=CHAIN" in nb00_code
 
 
 def test_headless_run_all_end_to_end(tmp_path: Path) -> None:
@@ -484,3 +491,281 @@ def test_multi_token_query_result_streaming_etl(tmp_path: Path) -> None:
     tok_a = df.filter(df["token_id"] == "TokA1111pump").sort("tx_idx")
     assert tok_a["trade_type"].to_list() == [8, 1]
     assert tok_a["has_genesis_mint"][0] is True
+
+
+def _make_bsc_row(
+    token_address: str,
+    trade_type: str,
+    block_id: int,
+    block_time: int,
+    bnb_amount: float,
+    token_ui: float,
+    gas_wei: int,
+    ori_sender: str,
+    caller: str | None = None,
+    receiver: str | None = None,
+    launch_time: str | None = None,
+) -> Dict[str, Any]:
+    caller_val = caller if caller is not None else ori_sender
+    receiver_val = receiver if receiver is not None else ori_sender
+    return {
+        "token_address": token_address,
+        "launch_datetime": "",
+        "block_datetime": "2026-12-11, 15:11",
+        "launch_time": launch_time,
+        "caller": caller_val,
+        "receiver": receiver_val,
+        "amount_token": str(int(round(token_ui * 10**18))),
+        "amount_coin": str(int(round(bnb_amount * 10**18))),
+        "trade_type": trade_type,
+        "block_id": f"{block_id:,}",
+        "block_time": f"{block_time:,}",
+        "gas": str(gas_wei),
+        "ori_sender": ori_sender,
+    }
+
+
+def _build_synthetic_bsc_token_rows(
+    token_ca: str,
+    dev_wallet: str,
+    launchpad_contract: str,
+    cabal_wallets: List[str],
+    cabal_gas_wei: int,
+    graduated: bool,
+    base_block: int,
+    base_time: int,
+    small_flap_curve: bool = False,
+) -> List[Dict[str, Any]]:
+    """Build synthetic BSC inner-pool token rows (18 decimals, trade_type=5 graduation, tax transfer, EVM MEV)."""
+    rows: List[Dict[str, Any]] = []
+    # 0. Genesis 1B Mint (trade_type == 8, caller = zero addr, receiver = launchpad contract)
+    rows.append(
+        _make_bsc_row(
+            token_address=token_ca,
+            trade_type="8",
+            block_id=base_block,
+            block_time=base_time,
+            bnb_amount=0.0,
+            token_ui=1_000_000_000.0,
+            gas_wei=98_123_450_000_000,
+            ori_sender=dev_wallet,
+            caller="0x0000000000000000000000000000000000000000",
+            receiver=launchpad_contract,
+        )
+    )
+    # 1. Dev initial buy (block +1)
+    dev_bnb = 0.25 if small_flap_curve else 0.80
+    dev_tok = 110_000_000.0
+    rows.append(_make_bsc_row(token_ca, "1", base_block + 1, base_time + 1, dev_bnb, dev_tok, 21_450_000_000_000, dev_wallet))
+
+    # 2. Synchronous exact-wei-gas Cabal buys in block +2 (multiples of 5000 wei — MUST be kept on BSC!)
+    c_bnb = 0.22 if small_flap_curve else 0.70
+    for cw in cabal_wallets:
+        rows.append(_make_bsc_row(token_ca, "1", base_block + 2, base_time + 1, c_bnb, 75_000_000.0, cabal_gas_wei, cw))
+
+    # 3. EVM gas-golfing MEV bot (0x000000...) in same block & gas — MUST be filtered from Master 1!
+    mev_addr = "0x000000abcde1234567890abcdef1234567890123"
+    rows.append(_make_bsc_row(token_ca, "1", base_block + 2, base_time + 1, 0.40, 40_000_000.0, cabal_gas_wei, mev_addr))
+    rows.append(_make_bsc_row(token_ca, "2", base_block + 3, base_time + 2, 0.41, 40_000_000.0, cabal_gas_wei, mev_addr))
+
+    # 4. Tax-token fee transfer to token contract itself (trade_type == 3, receiver == token_ca)
+    # MUST NOT trigger L2 hidden dispersion on BSC!
+    rows.append(
+        _make_bsc_row(
+            token_ca,
+            "3",
+            base_block + 4,
+            base_time + 2,
+            0.0,
+            2_500_000.0,
+            18_200_000_000_000,
+            "0xaaaa000000000000000000000000000000000001",
+            caller="0xaaaa000000000000000000000000000000000001",
+            receiver=token_ca,
+        )
+    )
+
+    # 5. Dev & cabal offload
+    rows.append(_make_bsc_row(token_ca, "2", base_block + 5, base_time + 3, dev_bnb * 0.95, 95_000_000.0, 22_000_000_000_000, dev_wallet))
+    if not graduated:
+        for cw in cabal_wallets:
+            rows.append(_make_bsc_row(token_ca, "2", base_block + 6, base_time + 4, c_bnb * 0.92, 72_000_000.0, cabal_gas_wei + 700_000, cw))
+    else:
+        for cw in cabal_wallets[:2]:
+            rows.append(_make_bsc_row(token_ca, "2", base_block + 6, base_time + 4, c_bnb * 0.85, 62_000_000.0, cabal_gas_wei + 700_000, cw))
+
+    # 6. Dispersed organic BSC retail buyers
+    n_steps = 26 if graduated else 10
+    p0 = 0.0020 if small_flap_curve else 0.0065
+    p_step = 0.0012 if small_flap_curve else 0.0030
+    step_bnb = (0.26 if small_flap_curve else 0.72) if graduated else 0.12
+    for s in range(n_steps):
+        blk = base_block + 8 + s * 2
+        ts = base_time + 5 + s
+        price = p0 + p_step * s
+        tok_out = (step_bnb / price) * 1_000_000.0
+        buyer = f"0x1111{s:04x}{token_ca[6:38]}"
+        rows.append(_make_bsc_row(token_ca, "1", blk, ts, step_bnb, tok_out, 15_000_000_000_000 + s * 111_000, buyer))
+
+    if graduated:
+        grad_bnb = 6.17 if small_flap_curve else 17.64
+        # BSC gold-standard graduation migration: trade_type == 5, 200M tokens + 6.17/17.64 BNB
+        rows.append(
+            _make_bsc_row(
+                token_ca,
+                "5",
+                base_block + 80,
+                base_time + 45,
+                grad_bnb,
+                200_000_000.0,
+                268_854_028_324_200,
+                dev_wallet,
+                caller=launchpad_contract,
+                receiver=f"0x9999{token_ca[6:42]}",
+            )
+        )
+        # Post-graduation PancakeSwap outer-pool trade (MUST be isolated as is_outer_pool == True)
+        rows.append(
+            _make_bsc_row(
+                token_ca,
+                "1",
+                base_block + 85,
+                base_time + 48,
+                1.50,
+                10_000_000.0,
+                45_000_000_000_000,
+                f"0x7777{token_ca[6:42]}",
+            )
+        )
+    return rows
+
+
+def test_bsc_all_launchpads_end_to_end_pipeline(tmp_path: Path) -> None:
+    """Verify BSC All-Inner-Pool (Four.meme + Flap + Generic 1B) ETL, Master 1-5, Playbooks, and Discovery."""
+    import polars as pl
+    from src.run_all import run_full_pipeline
+
+    raw_dir = tmp_path / "bsc_raw_inbox"
+    raw_dir.mkdir(parents=True)
+
+    cabal_mm = [
+        "0xaa00000000000000000000000000000000000001",
+        "0xaa00000000000000000000000000000000000002",
+        "0xaa00000000000000000000000000000000000003",
+        "0xaa00000000000000000000000000000000000004",
+    ]
+    cabal_rug = [
+        "0xbb00000000000000000000000000000000000001",
+        "0xbb00000000000000000000000000000000000002",
+        "0xbb00000000000000000000000000000000000003",
+    ]
+
+    all_rows: List[Dict[str, Any]] = []
+    four_mgr = "0x5c952063c7fc8610ffdb798152d69f0b9550762b"
+    flap_portal = "0xe2ce6ab80874fa9fa2aae65d277dd6b8e65c9de0"
+    other_factory = "0x3333000000000000000000000000000000000123"
+
+    # 3 graduated tokens across Four.meme (*4444), Flap small curve (*7777), and generic BSC launchpad (*abcd)
+    specs = [
+        ("0xAbCd000000000000000000000000000000014444", "0xd100000000000000000000000000000000000001", four_mgr, cabal_mm, 11_626_500_000_000, True, False),
+        ("0x1111000000000000000000000000000000027777", "0xd100000000000000000000000000000000000002", flap_portal, cabal_mm, 11_626_500_000_000, True, True),
+        ("0x222200000000000000000000000000000003abcd", "0xd100000000000000000000000000000000000003", other_factory, cabal_mm, 11_626_500_000_000, True, False),
+        # 3 rug/dead tokens across Four.meme (*ffff) & Flap (*8888)
+        ("0x333300000000000000000000000000000004ffff", "0xd200000000000000000000000000000000000001", four_mgr, cabal_rug, 11_388_700_000_000, False, False),
+        ("0x4444000000000000000000000000000000058888", "0xd200000000000000000000000000000000000002", flap_portal, cabal_rug, 11_388_700_000_000, False, False),
+        ("0x5555000000000000000000000000000000064444", "0xd200000000000000000000000000000000000003", four_mgr, cabal_rug, 11_388_700_000_000, False, False),
+    ]
+    for idx, (ca, dev_w, lp_c, cab, gas_w, is_grad, small_flap) in enumerate(specs):
+        all_rows.extend(
+            _build_synthetic_bsc_token_rows(
+                token_ca=ca,
+                dev_wallet=dev_w,
+                launchpad_contract=lp_c,
+                cabal_wallets=cab,
+                cabal_gas_wei=gas_w,
+                graduated=is_grad,
+                base_block=138_600_000 + idx * 500,
+                base_time=1_796_900_000 + idx * 300,
+                small_flap_curve=small_flap,
+            )
+        )
+
+    # Contamination rows that MUST be purged:
+    # (a) BSC USDT blue-chip
+    all_rows.append(
+        _make_bsc_row("0x55d398326f99059ff775485246999027b3197955", "1", 138_600_010, 1_796_900_010, 1.0, 600.0, 12_000_000_000_000, "0xeeee000000000000000000000000000000000001")
+    )
+    # (b) Random non-launchpad ERC-20 without 1B mint or TT5 graduation
+    all_rows.append(
+        _make_bsc_row("0x9999999999999999999999999999999999991234", "1", 138_600_011, 1_796_900_011, 0.5, 50_000_000.0, 12_000_000_000_000, "0xeeee000000000000000000000000000000000002")
+    )
+    # (c) Old already-graduated Four.meme outer-pool token trading at 5.0 BNB/M (>> 0.35 BNB/M inner ceiling)
+    all_rows.append(
+        _make_bsc_row("0x8888888888888888888888888888888888884444", "1", 138_600_012, 1_796_900_012, 5.0, 1_000_000.0, 12_000_000_000_000, "0xeeee000000000000000000000000000000000003")
+    )
+
+    # Write reverse-chronological multi-token query_result JSON
+    (raw_dir / "query_result_bsc_test.json").write_text(
+        "[\n" + ",\n".join(json.dumps(r) for r in reversed(all_rows)) + "\n]\n",
+        encoding="utf-8",
+    )
+
+    out_root = tmp_path / "bsc_work"
+    manifest = run_full_pipeline(
+        data_root=out_root,
+        raw_input=raw_dir,
+        epochs=3,
+        run_id="bsc_smoke_test",
+        chain="bsc",
+    )
+    assert manifest["status"] == "SUCCESS"
+    assert manifest["chain"] == "bsc"
+    assert manifest["coin_symbol"] == "BNB"
+    assert manifest["dataset"]["unique_tokens"] == 6
+    assert manifest["dataset"]["graduated_tokens"] == 3
+    assert manifest["dataset"]["ungraduated_tokens"] == 3
+    assert manifest["dataset"]["outer_events"] == 3
+
+    # Verify per-launchpad breakdown includes Four.meme, Flap, and generic BSC launchpad
+    lp_bd = manifest["dataset"]["launchpad_breakdown"]
+    assert lp_bd["four_meme"]["unique_tokens"] == 3
+    assert lp_bd["flap"]["unique_tokens"] == 2
+    assert lp_bd["other_bsc_launchpad"]["unique_tokens"] == 1
+
+    # Verify Parquet lowercasing, zero leakage, and launchpad column
+    df_pq = pl.read_parquet(str(out_root / "parquet_clean" / "trades_part_*.parquet"))
+    assert "launch_time" not in df_pq.columns
+    assert "0xabcd000000000000000000000000000000014444" in set(df_pq["token_id"].to_list())
+    assert "0x55d398326f99059ff775485246999027b3197955" not in set(df_pq["token_id"].to_list())
+
+    # Verify Master 1 caught both BSC wei-gas cabals & excluded EVM 0x000000 MEV bot
+    m1_df = pl.read_parquet(out_root / "master_tables" / "master_1_wallet_cabal_tags.parquet")
+    assert m1_df.height >= 7
+    m1_wallets = set(m1_df["wallet"].to_list())
+    assert set(cabal_mm).issubset(m1_wallets)
+    assert set(cabal_rug).issubset(m1_wallets)
+    assert not any(w.startswith("0x000000") for w in m1_wallets)
+
+    # Verify Master 5 BSC burner syndicates & watchlist metadata
+    m5_wl = json.loads((out_root / "playbook_outputs" / "burner_syndicate_watchlist.json").read_text(encoding="utf-8"))
+    assert m5_wl["chain"] == "bsc"
+    assert m5_wl["coin_symbol"] == "BNB"
+    assert m5_wl["summary"]["blacklist_syndicates"] >= 1
+    assert m5_wl["summary"]["conditional_mm_syndicates"] >= 1
+
+    # Verify Playbook rules & tax self-transfer did NOT falsely trigger L2 dispersion!
+    rules_json = json.loads((out_root / "playbook_outputs" / "auto_bot_rules.json").read_text(encoding="utf-8"))
+    assert rules_json["chain"] == "bsc"
+    assert rules_json["coin_symbol"] == "BNB"
+    assert rules_json["global_lethal_gates_v2"]["blocked_L2_spl_wash_or_zerobuy_dump"] == 0
+    assert "four_meme" in rules_json["launchpad_breakdown"]
+
+    # Verify BSC charts & markdown reports exist and use BNB labeling
+    pb_dir = out_root / "playbook_outputs"
+    assert (pb_dir / "bsc_inner_pool_quant_dashboard.png").exists()
+    assert (pb_dir / "stage01_etl_and_lgbm_baseline.png").exists()
+    checklist_txt = (pb_dir / "manual_trader_checklist.md").read_text(encoding="utf-8")
+    assert "BSC 全内盘" in checklist_txt and "BNB" in checklist_txt
+    summary_txt = (pb_dir / "overnight_summary.md").read_text(encoding="utf-8")
+    assert "BNB" in summary_txt and "four_meme" in summary_txt
+

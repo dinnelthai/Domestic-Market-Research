@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader, TensorDataset
 if sys.platform == "darwin":
     torch.set_num_threads(1)
 
-from src.config import TRADE_TYPE_BUY, TRADE_TYPE_SELL, assert_no_leakage_columns
+from src.config import TRADE_TYPE_BUY, TRADE_TYPE_SELL, assert_no_leakage_columns, get_chain_config
 
 SEQ_MAX_LEN: int = 128
 SEQ_FEAT_DIM: int = 5
@@ -81,7 +81,9 @@ class ScriptFingerprintTransformer(nn.Module):
 
 
 def _build_sequence_tensors(
-    swaps_df: pl.DataFrame, max_len: int = SEQ_MAX_LEN
+    swaps_df: pl.DataFrame,
+    max_len: int = SEQ_MAX_LEN,
+    gas_log_norm_divisor: float = 10.0,
 ) -> Tuple[List[str], np.ndarray, np.ndarray, np.ndarray]:
     """Construct [N, max_len, 5] tensor strictly from causal opening swaps."""
     assert_no_leakage_columns(list(SEQ_RAW_INPUT_COLS))
@@ -114,7 +116,7 @@ def _build_sequence_tensors(
         x_arr[idx, :L, 0] = direction
         x_arr[idx, :L, 1] = np.log1p(np.maximum(0.0, sol)).astype(np.float32)
         x_arr[idx, :L, 2] = np.log1p(np.maximum(0.0, sdelta)).astype(np.float32)
-        x_arr[idx, :L, 3] = (np.log1p(np.maximum(0.0, gas)) / 10.0).astype(np.float32)
+        x_arr[idx, :L, 3] = (np.log1p(np.maximum(0.0, gas)) / gas_log_norm_divisor).astype(np.float32)
         x_arr[idx, :L, 4] = mev.astype(np.float32)
         m_arr[idx, :L] = True
 
@@ -137,12 +139,20 @@ def _fit_single_encoder(
     device: torch.device,
 ) -> Tuple[ScriptFingerprintTransformer, bool]:
     model = ScriptFingerprintTransformer().to(device)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     x_t = _np_to_tensor(x_tr, torch.float32)
     m_t = _np_to_tensor(m_tr, torch.bool)
     y_t = _np_to_tensor(y_tr, torch.float32)
 
     dataset = TensorDataset(x_t, m_t, y_t)
-    loader = DataLoader(dataset, batch_size=min(batch_size, max(1, len(x_tr))), shuffle=True)
+    loader = DataLoader(
+        dataset,
+        batch_size=min(batch_size, max(1, len(x_tr))),
+        shuffle=True,
+        pin_memory=(device.type == "cuda"),
+    )
 
     n_pos = float((y_tr > 0.5).sum())
     n_neg = float((y_tr <= 0.5).sum())
@@ -152,21 +162,22 @@ def _fit_single_encoder(
     bce = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     mse = nn.MSELoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    use_amp_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     model.train()
     for _ in range(max(1, epochs)):
         for bx, bm, by in loader:
-            bx = bx.to(device)
-            bm = bm.to(device)
-            by = by.to(device)
+            bx = bx.to(device, non_blocking=True)
+            bm = bm.to(device, non_blocking=True)
+            by = by.to(device, non_blocking=True)
 
-            optimizer.zero_grad()
-            _, logits, recon = model(bx, bm)
-            weights = bm.unsqueeze(-1).float()
-            seq_mean_target = (bx * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1.0)
-            loss_recon = mse(recon, seq_mean_target)
-
-            loss = (bce(logits, by) + 0.25 * loss_recon) if has_two_classes else loss_recon
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp_bf16):
+                _, logits, recon = model(bx, bm)
+                weights = bm.unsqueeze(-1).float()
+                seq_mean_target = (bx * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1.0)
+                loss_recon = mse(recon, seq_mean_target)
+                loss = (bce(logits, by) + 0.25 * loss_recon) if has_two_classes else loss_recon
             loss.backward()
             optimizer.step()
 
@@ -187,7 +198,7 @@ def _train_and_extract_embeddings(
     np.random.seed(seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    eff_batch_size = max(batch_size, 256) if device.type == "cuda" else batch_size
+    eff_batch_size = max(batch_size, 512) if device.type == "cuda" else batch_size
     n_samples = len(x_arr)
     y_int = (y_arr > 0.5).astype(np.int64)
     n_pos = int((y_int == 1).sum())
@@ -240,8 +251,10 @@ def build_master2_script_purity(
     master1_df: pl.DataFrame | None = None,
     output_path: str | Path | None = None,
     epochs: int = 25,
+    chain: str = "sol",
 ) -> pl.DataFrame:
     """Generate Master Table 2: 16D Transformer Script Embeddings + 0-100 True Turnover Purity Score."""
+    cfg = get_chain_config(chain)
     emb_cols = [f"script_emb_{i:02d}" for i in range(EMBEDDING_DIM)]
     base_cols = [
         "token_id",
@@ -398,7 +411,9 @@ def build_master2_script_purity(
     )
 
     # 3. PyTorch Sequence Encoder
-    token_ids, x_arr, m_arr, y_arr = _build_sequence_tensors(swaps, max_len=SEQ_MAX_LEN)
+    token_ids, x_arr, m_arr, y_arr = _build_sequence_tensors(
+        swaps, max_len=SEQ_MAX_LEN, gas_log_norm_divisor=cfg.gas_log_norm_divisor
+    )
     embs, probs = _train_and_extract_embeddings(x_arr, m_arr, y_arr, epochs=epochs)
 
     emb_dict: Dict[str, object] = {

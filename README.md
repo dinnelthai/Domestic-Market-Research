@@ -1,11 +1,12 @@
-# Solana 内盘量化挖掘与全目标战法底座 (`Domestic-Market-Research`)
+# Solana & BSC 内盘量化挖掘与全目标战法底座 (`Domestic-Market-Research`)
 
-[![Colab 00 - 0-Popup Overnight Runner](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_All_In_One_Unattended_Pipeline.ipynb)
+[![Colab 00 - SOL A100 Overnight Runner](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_All_In_One_Unattended_Pipeline.ipynb)
+[![Colab 00-BSC - BSC All-Inner-Pool A100 Runner](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_BSC_All_In_One_Unattended_Pipeline.ipynb)
 [![Colab 01 - CPU High-RAM ETL & Baseline](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/01_CPU_HighRAM_ETL_and_Baseline.ipynb)
 [![Colab 02 - A100 GPU Master Tables](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/02_A100_GPU_Master_Tables_Pipeline.ipynb)
 [![Colab 03 - Dual-Mode Playbook Lab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/03_Inner_Pool_Playbook_Lab.ipynb)
 
-基于海量 Solana 内盘（Bonding Curve 联合曲线阶段）逐笔交易明细 JSON 数据，结合 **Google AI Ultra（Colab High-RAM CPU + A100 GPU + Google Drive）** 构建的「**一次清洗计算、四端共同调用**」链上微观结构量化研发工程。
+基于海量 **Solana（Pure Pump.fun）** 与 **BSC 全内盘（Four.meme / Flap / 其它发射台）** Bonding Curve 联合曲线逐笔交易明细 JSON 数据，结合 **Google AI Ultra（Colab High-RAM CPU + A100 GPU + Google Drive）** 构建的「**一次清洗计算、四端共同调用**」链上微观结构量化研发工程。
 
 ---
 
@@ -13,15 +14,20 @@
 
 | 模式 | 入口 | 算力档位 | 授权弹窗 | 核心能力 | 一键打开 |
 | :---: | :--- | :---: | :---: | :--- | :---: |
-| **全自动隔夜版** | `notebooks/00_All_In_One_Unattended_Pipeline.ipynb` | `A100 / T4 / CPU High-RAM` | **0 次**（官方 Google Drive API v3） | 单会话一气呵成跑完 Stage 01→02→03（多进程 ETL + A100 GPU），自动拉取云盘 `raw_inbox/` 或 `raw_trades.zip`，跑完回传最新结果并归档 `runs/<RUN_ID>/` 与晨间简报 `overnight_summary.md` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_All_In_One_Unattended_Pipeline.ipynb) |
+| **SOL 全自动隔夜版** | `notebooks/00_All_In_One_Unattended_Pipeline.ipynb` | `A100 / T4 / CPU High-RAM` | **0 次**（官方 Google Drive API v3） | 单会话一气呵成跑完 SOL Stage 01→02→03（多进程 ETL + A100 GPU），自动拉取云盘 `sol_meme_data/raw_inbox/` 或 `raw_trades.zip`，跑完回传最新结果并归档 `runs/<RUN_ID>/` 与晨间简报 | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_All_In_One_Unattended_Pipeline.ipynb) |
+| **BSC 全内盘隔夜版** | `notebooks/00_BSC_All_In_One_Unattended_Pipeline.ipynb` | `A100 / High-RAM` | **0 次**（官方 Drive API v3，支持自动降级 `drive.mount`） | 覆盖 BSC 全部内盘发射台（Four.meme `*4444`/`*ffff`、Flap `*7777`/`*8888` 及通用 1B/TT5 发射台）；18 位精度、自动剔除 USDT/主流币、`trade_type=5` 毕业识别、`0.5s/块` 双延迟回测 + 分发射台报告，自动同步云盘 `bsc_meme_data/` | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dinnelthai/Domestic-Market-Research/blob/main/notebooks/00_BSC_All_In_One_Unattended_Pipeline.ipynb) |
 
 **一次性配置（纯官方 SDK，之后永久 0 弹窗、0 Colab 警告）**：
 1. 在 Colab 左侧栏 **🔑 Secrets** 新增 **`GDRIVE_OAUTH_JSON`**（推荐，满血个人 2TB 空间，JSON 含 `client_id`、`client_secret`、`refresh_token`）或 **`GDRIVE_SA_JSON`**（Shared Drive 适用），开启 **Notebook access**。
-2. 以后直接把新数据丢进云盘 `sol_meme_data/raw_inbox/`（支持 `.zip` 或多币 `query_result_*.json`），点 `Run all` 即可去睡觉。
+2. 以后直接把新数据丢进云盘 `sol_meme_data/raw_inbox/`（SOL）或 `bsc_meme_data/raw_inbox/`（BSC，支持 `.zip` 或多币 `query_result_*.json`），点 `Run all` 即可去睡觉。
 
 > **本地极速全自动命令（中小批量数据 0 弹窗秒跑）**：
 > ```bash
-> python -m src.run_all --raw-input /path/to/new_batch_dir --data-root ./data/sol_meme_data
+> # Solana Pure Pump.fun
+> python -m src.run_all --chain sol --raw-input /path/to/sol_batch_dir --data-root ./data/sol_meme_data
+>
+> # BSC 全内盘 (Four.meme / Flap / 全发射台)
+> python -m src.run_all --chain bsc --raw-input /path/to/bsc_batch_dir --data-root ./data/bsc_meme_data
 > ```
 
 ---
@@ -49,9 +55,13 @@
   5. `master_5_burner_syndicate_registry.parquet`：一次性换壳烧录 Dev 与专职私有桥接钱包（`BUNDLER_BRIDGE` / `SPL_DUMPER_BRIDGE`）关联图谱及黑/白名单定性表
 - `playbook_outputs/`：
   - `burner_syndicate_watchlist.json`（`v2.1`）：`O(1)` 毫秒级换壳集团桥接钱包实时查询字典（区分 `BLACKLIST_BURNER_RUG_EMPIRE` 秒封黑名单与 `CONDITIONAL_WHITELIST_MM_SYNDICATE` 高毕业做市集团真/假局特征）
-  - `auto_bot_rules.json`（`v2.1`）：六道全局致死结构前置过滤（`L1` 流水线 Dev + `L1b` 样本外换壳桥接号实时识破 + `L2–L5`）+ 三大事件驱动特殊结构（`S1`、`S2`、`S3`）机器参数包
-  - `manual_trader_checklist.md`（`v2.1`）：《Pure Pump.fun 内盘特殊结构作战手册》
+  - `auto_bot_rules.json`（`v2.2`）：六道全局致死结构前置过滤（`L1` 流水线 Dev + `L1b` 样本外换壳桥接号实时识破 + `L2–L5`）+ 事件驱动特殊结构（`S1`、`S2 / S2-B`、收紧版 `S3`）机器参数包
+  - `manual_trader_checklist.md`（`v2.2`）：《Pure Pump.fun 内盘特殊结构作战手册》
   - `discovered_patterns.json` & `discovery_report.md`：无先验假设自动探索引擎（样本外验证 `+EV` 子结构、高致死陷阱规则、KMeans 庄家操盘流派聚类、换壳烧录 Dev 隐身集团溯源）
+
+### 实盘系统工程规范与联合种子库（对接 `logearn-pulse / Pump-Aegis`）
+- **实盘架构与策略权威蓝本**：`docs/PUMPFUN_V2_1_LIVE_STRATEGY_SPEC.md`（`v2.2` 跨 60 天三批次累计 `47,107` 币实证校准版）
+- **双批次合并换壳黑名单种子库**：`data/merged_seed_v2_2/burner_syndicate_watchlist.json`（`1,505` 个换壳集团与桥接钱包 `O(1)` 字典，含 `583` 个核心黑名单桥接号）
 
 ---
 

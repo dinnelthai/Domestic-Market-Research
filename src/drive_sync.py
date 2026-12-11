@@ -219,11 +219,18 @@ class DriveSyncClient:
         )
         return str(res["id"])
 
-    def resolve_root_folder(self, folder_name: str = "sol_meme_data", folder_id: Optional[str] = None) -> str:
+    def resolve_root_folder(
+        self,
+        folder_name: str = "sol_meme_data",
+        folder_id: Optional[str] = None,
+        create_if_missing: bool = False,
+    ) -> str:
         if folder_id:
             return folder_id
         found = self.find_child("root", folder_name, mime_type=FOLDER_MIME)
         if not found:
+            if create_if_missing:
+                return self.ensure_folder("root", folder_name)
             raise FileNotFoundError(f"Google Drive folder '{folder_name}' not found under MyDrive root.")
         return str(found["id"])
 
@@ -263,8 +270,25 @@ class DriveSyncClient:
             downloaded.append(dest)
             return downloaded
 
+        pq_folder = self.find_child(root_id, "parquet_clean", mime_type=FOLDER_MIME)
+        if pq_folder:
+            pq_items = [
+                f
+                for f in self.list_children(pq_folder["id"])
+                if f.get("mimeType") != FOLDER_MIME and f["name"].endswith(".parquet")
+            ]
+            if pq_items:
+                local_pq = local_work_root / "parquet_clean"
+                local_pq.mkdir(parents=True, exist_ok=True)
+                for item in pq_items:
+                    dest = local_pq / item["name"]
+                    print(f"[Drive API] Downloading pre-cleaned parquet_clean/{item['name']} ...")
+                    self.download_file(item["id"], dest)
+                    downloaded.append(dest)
+                return downloaded
+
         raise FileNotFoundError(
-            f"Neither `raw_inbox/*` nor `raw_trades.zip` found in Drive folder `{folder_name}`."
+            f"Neither `raw_inbox/*`, `raw_trades.zip`, nor `parquet_clean/*.parquet` found in Drive folder `{folder_name}`."
         )
 
     def push_outputs(
@@ -276,7 +300,9 @@ class DriveSyncClient:
         archive_run: bool = True,
     ) -> int:
         """Upload parquet_clean, master_tables, and playbook_outputs back to Google Drive."""
-        root_id = self.resolve_root_folder(folder_name=folder_name, folder_id=folder_id)
+        root_id = self.resolve_root_folder(
+            folder_name=folder_name, folder_id=folder_id, create_if_missing=True
+        )
         runs_root_id = self.ensure_folder(root_id, "runs") if archive_run else None
         run_dir_id = self.ensure_folder(runs_root_id, run_id) if runs_root_id else None
 
